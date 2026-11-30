@@ -367,6 +367,29 @@ TDX 可能整個縣市都回 `200 []`，但不會出錯（2026-10 高雄就這�
 - 正常關閉最多等 6 秒把佇列寫完，寫不完的計入 `dropped_on_shutdown`。程序被強制終止時，記憶體佇列中尚未寫入的快照（最多 256 筆）會遺失，已提交的資料不受影響；每批寫入是單一交易，不會留下寫到一半的快照。主機當機或斷電可能遺失最後幾筆交易（`synchronous=NORMAL`），資料庫本身保持一致。
 - 多個 worker 可共用同一個檔案，同一份快照只會存一次；各 worker 的計數各自獨立，狀態端點回報的是處理該請求的那個 worker（回應中的 `worker_pid`）。
 
+#### 預估準確度統計
+
+寫入執行緒每 60 秒（`accuracy_interval`）從已存的快照算出公車實際到站的時間，跟當初顯示的預估比較，結果給 `GET /api/v1/routes/{routeid}/eta-accuracy`（格式見下方「公車預估準確度回應格式」）。程式在 `app/eta_accuracy.py`，不另外打 TDX，也不需要新的環境變數；`ETA_OBSERVATIONS_ENABLED` 開著就會做。
+
+怎麼判斷到站（逐台車用車牌追蹤，沒有車牌的資料用不到，例如雙北）：
+
+- 這台車第一次在某站被標「進站」（`VehicleStopStatus` 1）：到站時間取它上一次被看到和這一次的中點，兩次相隔最多 120 秒，否則這次不算。
+- 沒標進站：這台車已經不列在該站，而且它還列著的站全在該站之後，就算過站；時間取前後兩次的中點，同樣最多相隔 120 秒，而且最後一次的 `EstimateTime` 要在 240 秒內。車在離站還遠的時候消失不算過站。
+- 被截斷（`truncated`）的快照不拿來判斷，缺的那幾列會被誤認成「已經過站」。
+
+誤差 = 實際到站 − （預估的上游時間 + `EstimateTime`），正值代表比顯示的晚。每次到站在每個「顯示幾分鐘」區間（1–3、3–5、5–10、10–20 分）只算一個值，是這台車對這站在該區間所有預估的平均，所以常被看到的車不會比只被看到幾次的車權重大。區間依「伺服器收到時倒數到多少」來分，也就是乘客實際看到的數字。
+
+儲存（同一個 `eta_observations.db`，只增加資料表，schema 版本不變）：
+
+- `eta_accuracy_bins`：每條路線、方向、天、區間，誤差每 10 秒一格有幾次到站。模擬的熱門路線（60 站、雙向各約 10 台車在跑）4 小時約 100 列。
+- `eta_accuracy_days`：每條路線、方向、天，有幾次到站（同一次到站只算一次）。
+- `eta_accuracy_progress`：每條路線算到哪個時間。快照至少要 10 分鐘前的才算（等晚到的寫入），累積滿 1 小時才算一次，一次最多 3 小時，並往前多讀 1 小時的預估。
+- `eta_accuracy_lease`：多 worker 時同一時間只有一個在算，租約 3 分鐘；持有者停了，別的 worker 會接手。兩個 worker 真的同時算到同一段，也只會存一次（以進度做 compare-and-set）。
+
+每次最多花 2 秒（`accuracy_budget_seconds`），超過就留到下一輪；一條路線的一段可能超過（熱門路線 3 小時約 1 秒），這段時間新的快照在佇列裡等。收集暫停中（磁碟不足、損壞等）或寫入失敗正在退避時不算。統計資料依天數保留，跟著 `ETA_OBSERVATIONS_RETENTION_DAYS` 刪；空間不足時刪的是原始快照，不刪統計。
+
+狀態端點多了 `accuracy_windows`、`accuracy_arrivals`、`accuracy_samples`、`accuracy_failures`、`accuracy_lease_held_elsewhere`（因為別的 worker 在算而跳過的次數）與 `last_accuracy_at`，一樣只屬於回答的那個 worker。
+
 ## API 端點
 
 所有端點皆掛在同一個 FastAPI 應用下，完整、即時的請求／回應規格請直接查看：
@@ -391,6 +414,7 @@ TDX 可能整個縣市都回 `200 []`，但不會出錯（2026-10 高雄就這�
 | GET | `/api/v1/routes/{routeid}/realtime` | 單一路線即時到站 |
 | GET | `/api/v1/batchroutes/{routeids}/realtime` | 批次查詢多條路線即時到站（同城市共用一次 TDX 請求） |
 | GET | `/api/v1/routes/{routeid}/realtime/buses` | 路線上所有公車目前位置 |
+| GET | `/api/v1/routes/{routeid}/eta-accuracy` | 過去約 30 天，顯示的到站時間和公車實際到站差多少（需開啟 ETA 觀測） |
 | GET | `/api/v1/cities/{city}/buses` | 整個城市的公車即時位置（全公車地圖）|
 | GET | `/api/v1/routes/{routeid}/stops` | 路線站序清單 |
 | GET | `/api/v1/routes/{routeid}/paths/{pathid}/points` | 路線線型座標點 |
@@ -649,6 +673,35 @@ curl http://127.0.0.1:8000/api/v1/routes/TPE307/realtime/buses
 路線詳情可使用 `GET /api/v1/routes/{routeid}/realtime?prefer_cached=true`：當伺服器快取超過一般 TTL，但 ETA 的來源時間與快照都仍在 90 秒內時，先回傳標記 `stale: true` 的原始快照，並在背景合併同城市的更新。首次查詢若 TDX 已提供來源時間有效的 ETA，會先回傳 `partial: true` 的 ETA 快照，同一筆刷新繼續取得車輛位置、回補與寫入行車時間；後續查詢取得完整快照。沒有可用原生 ETA 時，會等車輛位置及必要備援（例如新北公車）完成。回傳舊快照不會重設 `eta_reference_at`、`updated_at` 或 90 秒備援壽命；未帶參數的舊客戶端維持原有行為。
 
 `REALTIME_REQUEST_BUDGET_SECONDS` 限制各階段的上游等待與重試；同步 HTTP 讀取仍受底層網路 timeout 行為影響，因此不是整個 API 回應的硬性 SLA。背景靜態同步沿用原有長時間重試設定。
+
+### 公車預估準確度回應格式
+
+```bash
+curl http://127.0.0.1:8000/api/v1/routes/TXG300/eta-accuracy
+```
+
+```json
+{
+  "routeid": "TXG300",
+  "generated_at": 1795611231,
+  "window_days": 30,
+  "paths": [
+    {
+      "pathid": 1,
+      "arrivals": 412,
+      "bands": [
+        {"min_seconds": 60, "max_seconds": 180, "arrivals": 120, "p10": -62, "p50": -29, "p90": 18}
+      ]
+    }
+  ]
+}
+```
+
+- `pathid` 跟 `/realtime` 的方向相同；`arrivals` 是這個方向有多少次到站。
+- 每個 band 是「顯示 `[min_seconds, max_seconds)` 秒」時的預估，`arrivals` 是其中幾次到站，`p10`／`p50`／`p90` 是誤差（秒，實際到站減預估到站，正值代表比顯示的晚）的第 10、50、90 百分位。誤差以 10 秒一格累計，百分位最多差 5 秒。
+- 以整天計算，實際涵蓋 `window_days` 到多一天。
+- 收集中但資料還不夠時回 `200`，`paths` 為空陣列。伺服器沒開 ETA 觀測、路線所在縣市不在 `ETA_OBSERVATIONS_CITIES`、或路線不存在時回 `404`。讀不到資料庫時回 `503`。
+- 同一個 worker 對同一條路線的結果會沿用 10 分鐘。App 端顯示規則（區間少於 30 次到站顯示「紀錄不足」等）在 App 決定，伺服器照實回報。
 
 ## 身份驗證與 OAuth 設定
 

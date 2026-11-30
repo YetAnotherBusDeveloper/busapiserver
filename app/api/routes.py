@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import math
 from pathlib import Path
 import re
+import sqlite3
 import threading
 import time
 
@@ -598,6 +599,36 @@ def get_route_buses(routeid: str, request: Request) -> list[dict]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except requests.RequestException as exc:
         raise HTTPException(status_code=502, detail="TDX upstream request failed.") from exc
+
+
+@router.get("/api/v1/routes/{routeid}/eta-accuracy")
+def get_route_eta_accuracy(routeid: str, request: Request, response: Response) -> dict:
+    """How the ETAs shown for a route compared with when its buses arrived.
+
+    Per direction (``pathid``, as in ``/realtime``) and band of shown ETA
+    (``[min_seconds, max_seconds)``): how many arrivals, and the 10th, 50th
+    and 90th percentile of actual minus implied arrival in seconds (positive:
+    later than shown), over the last ``window_days``. Worked out from the
+    ETAs this server fetched anyway; no TDX request is made here.
+
+    404 when such data is not collected for the route; ``paths`` is empty
+    while too little has been seen.
+    """
+    collector = getattr(request.app.state, "eta_observations", None)
+    if collector is None:
+        raise HTTPException(status_code=404, detail="ETA accuracy is not collected on this server.")
+    routeid = _resolve_routeid(request, routeid, response)
+    city = guess_city_from_routeid(routeid, tuple(collector.config.cities))
+    if city is None or city not in collector.config.cities:
+        raise HTTPException(status_code=404, detail=f"ETA accuracy is not collected for route {routeid}.")
+    with get_connection(request.app.state.settings.db_path) as connection:
+        if not route_exists(connection, routeid):
+            raise HTTPException(status_code=404, detail=f"Route {routeid} was not found.")
+    try:
+        return collector.route_accuracy(city, routeid)
+    except sqlite3.Error as exc:
+        LOGGER.warning("eta accuracy read failed routeid=%s error=%s", routeid, exc)
+        raise HTTPException(status_code=503, detail="ETA accuracy is temporarily unavailable.") from exc
 
 
 @router.get("/api/v1/routes/{routeid}/paths/{pathid}/points")

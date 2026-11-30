@@ -32,7 +32,9 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from typing import Any, Callable, Iterable
 from urllib.parse import quote
+from uuid import uuid4
 
+from app import eta_accuracy
 from app.logging_utils import get_logger
 
 
@@ -98,6 +100,50 @@ CREATE TABLE IF NOT EXISTS eta_stop_states (
     PRIMARY KEY (city, subroute_uid, direction, stop_seq, src_update_at)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_eta_stop_states_src_update_at ON eta_stop_states(src_update_at);
+
+-- Derived from the tables above by app/eta_accuracy.py. New tables only add to
+-- version 1: a build that does not know them ignores them.
+--
+-- How many arrivals, per day and shown-ETA band, had each error. An arrival's
+-- error in a band is the mean over that bus's predictions for that stop in
+-- the band of (actual arrival - implied arrival); positive = later than shown.
+CREATE TABLE IF NOT EXISTS eta_accuracy_bins (
+    routeid   TEXT NOT NULL,
+    city      TEXT NOT NULL,
+    direction INTEGER NOT NULL,
+    day       INTEGER NOT NULL,  -- arrival time // 86400
+    band_min  INTEGER NOT NULL,  -- shown ETA in [band_min, band_max) seconds
+    band_max  INTEGER NOT NULL,
+    error_bin INTEGER NOT NULL,  -- error // BIN_SECONDS
+    arrivals  INTEGER NOT NULL,
+    PRIMARY KEY (routeid, city, direction, day, band_min, error_bin)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_eta_accuracy_bins_day ON eta_accuracy_bins(day);
+
+-- Arrivals with a prediction in any band; one arrival counts once here however
+-- many bands it is in.
+CREATE TABLE IF NOT EXISTS eta_accuracy_days (
+    routeid   TEXT NOT NULL,
+    city      TEXT NOT NULL,
+    direction INTEGER NOT NULL,
+    day       INTEGER NOT NULL,
+    arrivals  INTEGER NOT NULL,
+    PRIMARY KEY (routeid, city, direction, day)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS eta_accuracy_progress (
+    city          TEXT NOT NULL,
+    routeid       TEXT NOT NULL,
+    scanned_until INTEGER NOT NULL,  -- arrivals up to this upstream time are counted
+    PRIMARY KEY (city, routeid)
+) WITHOUT ROWID;
+
+-- The one worker counting arrivals at a time.
+CREATE TABLE IF NOT EXISTS eta_accuracy_lease (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    owner      TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
 """
 
 _HAS_PREDICTION = ("has-prediction",)
@@ -105,6 +151,8 @@ _HAS_PREDICTION = ("has-prediction",)
 _SQLITE_BUSY, _SQLITE_LOCKED, _SQLITE_CORRUPT, _SQLITE_FULL, _SQLITE_NOTADB = 5, 6, 11, 13, 26
 # Quarantined copies are never deleted here; stop making them at this many.
 _MAX_QUARANTINED_COPIES = 3
+# Routes whose endpoint answer is kept in memory per worker.
+_ACCURACY_CACHE_ENTRIES = 1024
 
 
 @dataclass(frozen=True)
@@ -125,6 +173,12 @@ class EtaObservationConfig:
     flush_interval: float = 0.5
     maintenance_interval: float = 600.0
     wal_limit_bytes: int = 16 * 1024**2
+    # Arrivals are worked out on the writer thread every interval, for at most
+    # the budget (one route window may run over it). Writes queue meanwhile.
+    accuracy_interval: float = 60.0
+    accuracy_budget_seconds: float = 2.0
+    # How long the endpoint's answer for a route is reused.
+    accuracy_cache_seconds: float = 600.0
 
 
 def _unix(value: Any) -> int | None:
@@ -282,6 +336,10 @@ class EtaObservationStore:
         self._last_state: dict[tuple, tuple] = {}
         self._seeded: set[tuple] = set()
         self.auto_vacuum = False
+        # Names this store in eta_accuracy_lease; unique across processes.
+        self._owner = f"{os.getpid()}-{uuid4().hex[:12]}"
+        # Newest snapshot time already looked at for routes to scan.
+        self._discovered_until = 0
 
     # -- connection -------------------------------------------------------
     def open(self) -> sqlite3.Connection:
@@ -400,6 +458,7 @@ class EtaObservationStore:
         self.close()
         self._last_state.clear()
         self._seeded.clear()
+        self._discovered_until = 0
         path = self.config.db_path
         if not path.exists():
             return "healthy", None
@@ -603,7 +662,11 @@ class EtaObservationStore:
     def maintain(self, *, budget_seconds: float = 5.0) -> dict[str, int]:
         deadline = time.monotonic() + budget_seconds
         now = int(self._clock())
-        result = {"expired": self._delete_before(now - self.config.retention_seconds, deadline=deadline), "evicted": 0}
+        cutoff = now - self.config.retention_seconds
+        result = {"expired": self._delete_before(cutoff, deadline=deadline), "evicted": 0}
+        # Arrival counts are tiny next to the predictions they came from, so
+        # they go by age only, never to make room.
+        eta_accuracy.expire_accuracy(self.open(), cutoff)
         self._reclaim()
         # Over budget even after retention: give up the oldest hours first.
         # Recent observations are worth more than a full 30 days of them.
@@ -636,6 +699,37 @@ class EtaObservationStore:
             * connection.execute("PRAGMA page_size").fetchone()[0]
         )
 
+    # -- accuracy -----------------------------------------------------------
+    def build_accuracy(self, *, budget_seconds: float, lease_seconds: int) -> dict[str, int]:
+        """Score arrivals for routes with settled, unscanned snapshots, oldest first.
+
+        Does nothing while another worker holds the lease. Stops starting new
+        route windows once ``budget_seconds`` have passed.
+        """
+        connection = self.open()
+        now = int(self._clock())
+        counts = {"windows": 0, "arrivals": 0, "samples": 0, "lease_held_elsewhere": 0}
+        if not eta_accuracy.take_lease(connection, owner=self._owner, now=now, seconds=lease_seconds):
+            counts["lease_held_elsewhere"] = 1
+            return counts
+        deadline = time.monotonic() + budget_seconds
+        # Look a little behind the last look: a snapshot can be stored after
+        # newer ones (a slow worker, a replaced truncated copy).
+        newest = eta_accuracy.discover_routes(
+            connection, source=SOURCE_TDX,
+            after=max(0, self._discovered_until - eta_accuracy.SETTLE_SECONDS),
+        )
+        self._discovered_until = max(self._discovered_until, newest)
+        for city, routeid, start in eta_accuracy.due_routes(connection, now=now):
+            if time.monotonic() >= deadline:
+                break
+            result = eta_accuracy.build_window(
+                connection, source=SOURCE_TDX, city=city, routeid=routeid, start=start, now=now,
+            )
+            for key, value in result.items():
+                counts[key] += value
+        return counts
+
 
 class EtaObservationCollector:
     """Bounded queue in front of the store; every failure stays in here."""
@@ -658,7 +752,10 @@ class EtaObservationCollector:
         self._shutdown_deadline = float("inf")
         self._retry_at = 0.0
         self._next_maintenance = 0.0
+        self._next_accuracy = 0.0
         self._last_quarantine = float("-inf")
+        # (city, routeid) -> (time.monotonic() it expires at, endpoint answer)
+        self._accuracy_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self._stats: dict[str, Any] = {
             "state": "stopped",
             "paused_reason": None,
@@ -677,6 +774,13 @@ class EtaObservationCollector:
             "maintenance_failures": 0,
             "expired_snapshots": 0,
             "evicted_snapshots": 0,
+            "accuracy_windows": 0,
+            "accuracy_arrivals": 0,
+            "accuracy_samples": 0,
+            "accuracy_failures": 0,
+            # Runs skipped because another worker was building.
+            "accuracy_lease_held_elsewhere": 0,
+            "last_accuracy_at": None,
             "corruption_suspected": 0,
             "corruption_recoveries": 0,
             "quarantine_deferred": 0,
@@ -796,6 +900,7 @@ class EtaObservationCollector:
         # Space was just checked; the first clean-up waits a full interval so
         # a restart loop does not spend its time on maintenance.
         self._next_maintenance = time.monotonic() + self.config.maintenance_interval
+        self._next_accuracy = time.monotonic() + self.config.accuracy_interval
         while not self._stop.is_set() or not self._queue.empty():
             if time.monotonic() >= self._shutdown_deadline:
                 break
@@ -804,6 +909,8 @@ class EtaObservationCollector:
                 self._write(batch)
             if not self._stop.is_set() and time.monotonic() >= self._next_maintenance:
                 self._maintain()
+            if not self._stop.is_set() and time.monotonic() >= self._next_accuracy:
+                self._build_accuracy()
         pending = self._queue.qsize()
         if pending:
             self._bump("dropped_on_shutdown", pending)
@@ -917,6 +1024,55 @@ class EtaObservationCollector:
         if self._stats["paused_reason"] != reason:
             LOGGER.warning("eta observation collection paused reason=%s", reason)
         self._set(state="paused", paused_reason=reason)
+
+    def _build_accuracy(self) -> None:
+        self._next_accuracy = time.monotonic() + self.config.accuracy_interval
+        # Paused means nothing gets written; backing off means the file is unwell.
+        if self._stats["paused_reason"] is not None or time.monotonic() < self._retry_at:
+            return
+        try:
+            counts = self._store.build_accuracy(
+                budget_seconds=self.config.accuracy_budget_seconds,
+                # Outlives a missed run or two, so the lease only changes
+                # hands when its owner has stopped.
+                lease_seconds=max(1, int(3 * self.config.accuracy_interval)),
+            )
+        except Exception as error:
+            self._fail("accuracy_failures", error)
+            self._handle_storage_error(error, backoff=False)
+            return
+        with self._lock:
+            if counts["lease_held_elsewhere"]:
+                self._stats["accuracy_lease_held_elsewhere"] += 1
+                return
+            self._stats["accuracy_windows"] += counts["windows"]
+            self._stats["accuracy_arrivals"] += counts["arrivals"]
+            self._stats["accuracy_samples"] += counts["samples"]
+            self._stats["last_accuracy_at"] = int(self._clock())
+
+    # -- reading, from any thread ------------------------------------------
+    def route_accuracy(self, city: str, routeid: str) -> dict[str, Any]:
+        """``GET /api/v1/routes/{routeid}/eta-accuracy`` for one route.
+
+        Reads through a connection of its own, never the writer's, and keeps
+        each answer for ``accuracy_cache_seconds``. Raises ``sqlite3.Error``
+        when the file cannot be read.
+        """
+        key = (city, routeid)
+        with self._lock:
+            cached = self._accuracy_cache.get(key)
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1]
+        answer = eta_accuracy.load_route_accuracy(
+            self.config.db_path, city=city, routeid=routeid, now=int(self._clock()),
+            window_seconds=self.config.retention_seconds,
+        )
+        with self._lock:
+            self._accuracy_cache.pop(key, None)
+            self._accuracy_cache[key] = (time.monotonic() + self.config.accuracy_cache_seconds, answer)
+            while len(self._accuracy_cache) > _ACCURACY_CACHE_ENTRIES:
+                del self._accuracy_cache[next(iter(self._accuracy_cache))]
+        return answer
 
     def _check_space(self) -> None:
         used = self._store.disk_bytes()
