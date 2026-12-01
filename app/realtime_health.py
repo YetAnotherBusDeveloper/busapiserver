@@ -35,13 +35,21 @@ class RealtimeFeedEvent:
     route_count: int
     # None while the feed is still empty.
     recovered_at: int | None = None
+    # True when the city is being kept alive by a fallback source (e.g. Taichung
+    # eBus) even though TDX itself is still empty. Downgrades the alert to an
+    # informational notice: users are NOT seeing blanks.
+    served_by_fallback: bool = False
+    fallback_route_count: int = 0
 
 
 @dataclass
 class _EmptyStreak:
     since: float
     routeids: set[str] = field(default_factory=set)
-    alerted: bool = False
+    # A red "blank for users" alert was posted.
+    red_alerted: bool = False
+    # An informational "upstream empty, fallback serving" notice was posted.
+    info_alerted: bool = False
 
 
 class EmptyRealtimeMonitor:
@@ -67,10 +75,21 @@ class EmptyRealtimeMonitor:
             or self.settings.feedback_discord_webhook_url
         )
 
-    def record(self, city: str, routeids: Iterable[str], item_count: int) -> None:
+    def record(
+        self,
+        city: str,
+        routeids: Iterable[str],
+        item_count: int,
+        *,
+        fallback_covered: int = 0,
+    ) -> None:
         """Feed in one ETA refresh that returned a body (not a 304).
 
-        ``item_count`` is the number of rows that mapped onto ``routeids``.
+        ``item_count`` is the number of rows that mapped onto ``routeids``
+        (TDX rows only). ``fallback_covered`` is how many of the tracked routes
+        a fallback source (e.g. Taichung eBus) filled this same refresh. When
+        it is > 0 users are not seeing blanks, so the "blank for users" alert is
+        downgraded to a single informational "serving fallback" notice.
         """
         if not self.enabled:
             return
@@ -80,7 +99,7 @@ class EmptyRealtimeMonitor:
         with self._lock:
             if item_count > 0:
                 streak = self._streaks.pop(city, None)
-                if streak is not None and streak.alerted:
+                if streak is not None and (streak.red_alerted or streak.info_alerted):
                     event = RealtimeFeedEvent(
                         city=city,
                         empty_since=int(streak.since),
@@ -93,25 +112,46 @@ class EmptyRealtimeMonitor:
                     if len(streak.routeids) >= _MAX_TRACKED_ROUTES:
                         break
                     streak.routeids.add(routeid)
-                if (
-                    not streak.alerted
-                    and now - streak.since >= self.settings.realtime_empty_alert_after_seconds
+                threshold_met = (
+                    now - streak.since >= self.settings.realtime_empty_alert_after_seconds
                     and len(streak.routeids) >= MIN_EMPTY_ROUTES
-                ):
-                    streak.alerted = True
-                    event = RealtimeFeedEvent(
-                        city=city,
-                        empty_since=int(streak.since),
-                        route_count=len(streak.routeids),
-                    )
+                )
+                if threshold_met:
+                    if fallback_covered > 0:
+                        # Users are not blank; post one informational notice.
+                        if not streak.info_alerted and not streak.red_alerted:
+                            streak.info_alerted = True
+                            event = RealtimeFeedEvent(
+                                city=city,
+                                empty_since=int(streak.since),
+                                route_count=len(streak.routeids),
+                                served_by_fallback=True,
+                                fallback_route_count=fallback_covered,
+                            )
+                    elif not streak.red_alerted:
+                        # Fallback is not covering (or absent): real blank alert.
+                        # Escalates over an earlier informational notice.
+                        streak.red_alerted = True
+                        event = RealtimeFeedEvent(
+                            city=city,
+                            empty_since=int(streak.since),
+                            route_count=len(streak.routeids),
+                        )
 
         if event is None:
             return
         if event.recovered_at is None:
-            LOGGER.warning(
-                "realtime feed empty city=%s since=%s routes=%s",
-                event.city, event.empty_since, event.route_count,
-            )
+            if event.served_by_fallback:
+                LOGGER.info(
+                    "realtime feed upstream-empty but fallback serving city=%s since=%s "
+                    "routes=%s fallback_routes=%s",
+                    event.city, event.empty_since, event.route_count, event.fallback_route_count,
+                )
+            else:
+                LOGGER.warning(
+                    "realtime feed empty city=%s since=%s routes=%s",
+                    event.city, event.empty_since, event.route_count,
+                )
         else:
             LOGGER.info(
                 "realtime feed recovered city=%s empty_since=%s",
@@ -129,6 +169,8 @@ class EmptyRealtimeMonitor:
                     empty_since=event.empty_since,
                     route_count=event.route_count,
                     recovered_at=event.recovered_at,
+                    served_by_fallback=event.served_by_fallback,
+                    fallback_route_count=event.fallback_route_count,
                 )
             except Exception:
                 LOGGER.exception("realtime feed alert failed city=%s", event.city)

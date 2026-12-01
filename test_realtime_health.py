@@ -160,6 +160,56 @@ class EmptyRealtimeMonitorTests(unittest.TestCase):
 
         self.assertEqual(len(self.events), 1)
 
+    def test_fallback_covered_downgrades_to_one_info_notice(self) -> None:
+        monitor = self._monitor()
+        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered=3)
+        self._at(900)
+        # At the threshold, fallback covers the city -> informational notice.
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=3)
+        self._at(1800)
+        # Further covered ticks must not repeat the notice.
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=3)
+
+        self.assertEqual(
+            self.events,
+            [RealtimeFeedEvent(
+                city="Taichung",
+                empty_since=1_000_000,
+                route_count=3,
+                served_by_fallback=True,
+                fallback_route_count=3,
+            )],
+        )
+
+    def test_fallback_stopping_escalates_info_to_red_alert(self) -> None:
+        monitor = self._monitor()
+        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered=3)
+        self._at(900)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=3)
+        # Fallback now fails to cover -> users blank -> escalate to red alert.
+        self._at(1000)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=0)
+        self._at(1100)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=0)
+
+        self.assertEqual(
+            [e.served_by_fallback for e in self.events],
+            [True, False],
+        )
+        self.assertIsNone(self.events[1].recovered_at)
+
+    def test_recovery_reported_after_info_notice(self) -> None:
+        monitor = self._monitor()
+        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered=3)
+        self._at(900)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=3)
+        self._at(1200)
+        monitor.record("Taichung", ["TXG1"], 50)  # TDX data back
+
+        self.assertEqual(len(self.events), 2)
+        self.assertTrue(self.events[0].served_by_fallback)
+        self.assertEqual(self.events[1].recovered_at, 1_001_200)
+
 
 class NotifyRealtimeFeedTests(unittest.TestCase):
     def _post(self, settings: Settings, **kwargs) -> Mock:
@@ -210,6 +260,20 @@ class NotifyRealtimeFeedTests(unittest.TestCase):
                 )
             )
         post.assert_not_called()
+
+    def test_fallback_served_notice_is_informational(self) -> None:
+        post = self._post(
+            _settings(),
+            city="Taichung",
+            empty_since=1_793_000_000,
+            route_count=12,
+            served_by_fallback=True,
+            fallback_route_count=9,
+        )
+        embed = post.call_args.kwargs["json"]["embeds"][0]
+        self.assertIn("serving fallback", embed["title"])
+        self.assertIn("NOT blank", embed["description"])
+        self.assertEqual(embed["color"], 0xFEE75C)
 
 
 if __name__ == "__main__":

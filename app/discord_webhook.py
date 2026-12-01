@@ -104,6 +104,7 @@ def notify_new_feedback(
 
 _ALERT_COLOR = 0xED4245
 _RECOVERED_COLOR = 0x57F287
+_FALLBACK_COLOR = 0xFEE75C
 
 
 def notify_realtime_feed(
@@ -113,17 +114,38 @@ def notify_realtime_feed(
     empty_since: int,
     route_count: int,
     recovered_at: int | None = None,
+    served_by_fallback: bool = False,
+    fallback_route_count: int = 0,
 ) -> bool:
     """Report that a city's realtime ETA feed went empty, or came back.
 
-    ``recovered_at`` of None means the feed is still empty. Returns True if the
-    webhook was delivered; never raises.
+    ``recovered_at`` of None means the feed is still empty. ``served_by_fallback``
+    means TDX is still empty but another source (e.g. Taichung eBus) is covering
+    the city, so users are not seeing blanks — this downgrades the message to an
+    informational notice. Returns True if the webhook was delivered; never raises.
     """
     webhook_url = settings.realtime_alert_discord_webhook_url or settings.feedback_discord_webhook_url
     if not webhook_url:
         return False
 
-    if recovered_at is None:
+    if recovered_at is None and served_by_fallback:
+        embed = {
+            "title": f"⚠️ Realtime feed empty upstream — serving fallback: {city}",
+            "description": (
+                f"TDX has produced no ETA rows for {city} since <t:{empty_since}:R>, "
+                f"but the {city} fallback feed is covering "
+                f"{fallback_route_count} of {route_count} route(s), so arrival times are "
+                "NOT blank for users. Investigate why the upstream TDX feed is empty."
+            ),
+            "color": _FALLBACK_COLOR,
+            "fields": [
+                {"name": "City", "value": city, "inline": True},
+                {"name": "Empty since", "value": f"<t:{empty_since}:f>", "inline": True},
+                {"name": "Routes covered", "value": f"{fallback_route_count}/{route_count}", "inline": True},
+            ],
+            "timestamp": _iso8601(empty_since),
+        }
+    elif recovered_at is None:
         embed = {
             "title": f"⚠️ Realtime feed empty: {city}",
             "description": (

@@ -33,6 +33,13 @@ from app.route_aliases import get_route_alias_index
 from app.request_budget import budget_lock, realtime_budget, remaining_seconds, request_budget
 from app.tdx_auth import TDXTokenManager
 from app.tdx_client import TDXClient, TDXJSONResponse
+from app.taichung_ebus import (
+    TAICHUNG_EBUS_SOURCE,
+    TaichungEbusClient,
+    build_bus_items as _build_taichung_bus_items,
+    build_eta_items as _build_taichung_eta_items,
+    normalize_route_name as _normalize_route_name,
+)
 
 
 STOP_STATUS_MESSAGES = {
@@ -47,7 +54,7 @@ REALTIME_FETCH_STATE_RETENTION_SECONDS = 86400
 TDX_SOURCE = "tdx"
 BACKFILL_BUSES_SOURCE = "backfill_buses"
 NTPC_OPENDATA_SOURCE = "ntpc_opendata"
-ETA_SOURCES = {TDX_SOURCE, BACKFILL_BUSES_SOURCE, NTPC_OPENDATA_SOURCE}
+ETA_SOURCES = {TDX_SOURCE, BACKFILL_BUSES_SOURCE, NTPC_OPENDATA_SOURCE, TAICHUNG_EBUS_SOURCE}
 BACKFILL_MAX_STOP_DISTANCE_METERS = 500.0
 BACKFILL_MAX_ANCHOR_STOP_DISTANCE_METERS = 150.0
 BACKFILL_MAX_DISAPPEARANCE_SECONDS = 90
@@ -1101,11 +1108,13 @@ class RealtimeService:
         ntpc_opendata_client: NtpcOpenDataClient | None = None,
         empty_feed_monitor: EmptyRealtimeMonitor | None = None,
         eta_observations: EtaObservationCollector | None = None,
+        taichung_ebus_client: TaichungEbusClient | None = None,
     ) -> None:
         self.settings = settings
         self.client = client
         self.route_buses_service = route_buses_service
         self.ntpc_opendata_client = ntpc_opendata_client
+        self.taichung_ebus_client = taichung_ebus_client
         self.empty_feed_monitor = empty_feed_monitor or EmptyRealtimeMonitor(settings)
         self.eta_observations = eta_observations
         self._cache: dict[str, CacheEntry] = {}
@@ -1472,6 +1481,97 @@ class RealtimeService:
             if fallback_items:
                 items_by_route[routeid].extend(fallback_items)
 
+    def _apply_taichung_eta_fallback(
+        self,
+        city: str,
+        static_routes: dict[str, dict[str, Any]],
+        items_by_route: dict[str, list[dict[str, Any]]],
+        buses_by_route: dict[str, list[dict[str, Any]]],
+    ) -> int:
+        """Fill Taichung routes that TDX returned nothing for, from eBus.
+
+        Mirrors ``_apply_ntpc_eta_fallback``: only routes with no TDX rows are
+        touched, so TDX always wins when it has data. Runs *after*
+        ``_observe_eta`` so the synthetic rows never reach the ETA observation
+        store. Any failure is swallowed — a broken fallback must never turn a
+        working-but-empty TDX response into an error.
+
+        Returns the number of routes the fallback filled, so the caller can pass
+        it to ``EmptyRealtimeMonitor.record`` and downgrade the blank-city alert.
+        """
+        client = self.taichung_ebus_client
+        if city != "Taichung" or client is None or not self.settings.taichung_fallback_enabled:
+            return 0
+
+        missing = [routeid for routeid in static_routes if not items_by_route.get(routeid)]
+        if not missing:
+            return 0
+        missing.sort()
+        capped = missing[: max(0, self.settings.taichung_ebus_max_routes_per_refresh)]
+        if len(missing) > len(capped):
+            LOGGER.info(
+                "taichung ebus fallback capped city=%s missing=%s capped=%s",
+                city, len(missing), len(capped),
+            )
+
+        try:
+            name_to_xno = client.route_name_to_xno()
+        except Exception:
+            LOGGER.warning("taichung ebus route index unavailable; skipping fallback")
+            return 0
+
+        xno_by_route: dict[str, int] = {}
+        for routeid in capped:
+            xno = name_to_xno.get(_normalize_route_name(static_routes[routeid].get("name")))
+            if xno is not None:
+                xno_by_route[routeid] = xno
+        if not xno_by_route:
+            LOGGER.info(
+                "taichung ebus fallback found no route mapping missing=%s", len(capped),
+            )
+            return 0
+
+        try:
+            payloads = client.fetch_route_payloads(xno_by_route.values())
+        except Exception:
+            LOGGER.warning(
+                "taichung ebus fallback fetch failed routes=%s", len(xno_by_route),
+            )
+            return 0
+
+        now_ts = int(time.time())
+        covered = 0
+        filled_rows = 0
+        for routeid, xno in xno_by_route.items():
+            payload = payloads.get(xno)
+            if not payload:
+                continue
+            static_route = static_routes[routeid]
+            try:
+                eta_items = _build_taichung_eta_items(routeid, static_route, payload, now_ts=now_ts)
+            except Exception:
+                LOGGER.warning("taichung ebus eta adapt failed routeid=%s", routeid)
+                continue
+            if eta_items:
+                items_by_route[routeid].extend(eta_items)
+                covered += 1
+                filled_rows += len(eta_items)
+            # Best-effort live bus positions so the map/backfill keep working.
+            if not buses_by_route.get(routeid):
+                try:
+                    bus_items = _build_taichung_bus_items(routeid, static_route, payload)
+                except Exception:
+                    bus_items = []
+                if bus_items:
+                    buses_by_route[routeid].extend(bus_items)
+
+        if covered:
+            LOGGER.info(
+                "taichung ebus fallback served city=%s routes=%s rows=%s missing=%s",
+                city, covered, filled_rows, len(missing),
+            )
+        return covered
+
     def _refresh_city_cache_for_routes(
         self,
         city: str,
@@ -1544,10 +1644,10 @@ class RealtimeService:
             routeid = _tdx_item_to_local(city, item, settings=self.settings)
             if routeid in static_routes:
                 items_by_route[routeid].append(item)
-        self.empty_feed_monitor.record(
-            city, effective_routeids, sum(len(items) for items in items_by_route.values()),
-        )
         self._observe_eta(city, items_by_route, truncated=bool(getattr(response, "truncated", False)))
+        # Count TDX rows only, before any fallback pads items_by_route: the
+        # monitor must still see "TDX empty" even when a fallback covers it.
+        tdx_item_count = sum(len(items) for items in items_by_route.values())
 
         buses_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in (buses_response.payload if buses_response is not None else []) or []:
@@ -1555,6 +1655,12 @@ class RealtimeService:
             if routeid in static_routes:
                 buses_by_route[routeid].append(item)
         self._apply_ntpc_eta_fallback(city, static_routes, items_by_route, buses_by_route)
+        taichung_covered = self._apply_taichung_eta_fallback(
+            city, static_routes, items_by_route, buses_by_route,
+        )
+        self.empty_feed_monitor.record(
+            city, effective_routeids, tdx_item_count, fallback_covered=taichung_covered,
+        )
 
         for routeid, static_route in static_routes.items():
             buses = _build_buses_payload(buses_by_route.get(routeid, []))
@@ -1643,9 +1749,8 @@ class RealtimeService:
                 items_by_route[routeid].append(item)
         # Count rows that landed on a route, not raw rows: TDX answering with
         # rows we can no longer map leaves users just as blank as answering [].
-        self.empty_feed_monitor.record(
-            city, effective_routeids, sum(len(items) for items in items_by_route.values()),
-        )
+        # Measured before any fallback pads items_by_route (see record below).
+        tdx_item_count = sum(len(items) for items in items_by_route.values())
         self._observe_eta(city, items_by_route, truncated=bool(getattr(response, "truncated", False)))
 
         if on_eta_ready is not None and items_by_route.get(requested_routeid):
@@ -1674,6 +1779,12 @@ class RealtimeService:
             if routeid in static_routes:
                 buses_by_route[routeid].append(item)
         self._apply_ntpc_eta_fallback(city, static_routes, items_by_route, buses_by_route)
+        taichung_covered = self._apply_taichung_eta_fallback(
+            city, static_routes, items_by_route, buses_by_route,
+        )
+        self.empty_feed_monitor.record(
+            city, effective_routeids, tdx_item_count, fallback_covered=taichung_covered,
+        )
 
         for routeid, static_route in static_routes.items():
             buses = _build_buses_payload(buses_by_route.get(routeid, []))
@@ -1757,6 +1868,25 @@ class RealtimeService:
                     [routeid]
                 )
                 items = _build_ntpc_eta_items(routeid, static_route, rows_by_route.get(routeid, []))
+            if (
+                not items
+                and routeid.upper().startswith("TXG")
+                and self.taichung_ebus_client is not None
+                and self.settings.taichung_fallback_enabled
+            ):
+                try:
+                    xno = self.taichung_ebus_client.route_name_to_xno().get(
+                        _normalize_route_name(static_route.get("name"))
+                    )
+                    payload = self.taichung_ebus_client.fetch_route_payload(xno) if xno is not None else None
+                    if payload:
+                        items = _build_taichung_eta_items(routeid, static_route, payload)
+                        if not buses:
+                            buses = _build_buses_payload(
+                                _build_taichung_bus_items(routeid, static_route, payload)
+                            )
+                except Exception:
+                    LOGGER.warning("taichung ebus single-route fallback failed routeid=%s", routeid)
             snapshot = self._build_snapshot(routeid, static_route, items, realtime_buses=buses)
             if fetched_buses and self.route_buses_service is not None:
                 self.route_buses_service.seed_cache(routeid, buses)
@@ -2337,13 +2467,19 @@ def main() -> None:
 
     token_manager = TDXTokenManager(settings)
     client = TDXClient(settings, token_manager)
-    service = RealtimeService(settings, client)
+    taichung_ebus_client = TaichungEbusClient(
+        base_url=settings.taichung_ebus_base_url,
+        request_timeout=settings.taichung_ebus_timeout,
+        cache_ttl_seconds=settings.taichung_ebus_cache_ttl,
+    )
+    service = RealtimeService(settings, client, taichung_ebus_client=taichung_ebus_client)
 
     try:
         snapshot = service.get_snapshot(args.routeid, force_refresh=True)
         print(json.dumps(snapshot, ensure_ascii=False, indent=2))
     finally:
         client.close()
+        taichung_ebus_client.close()
         token_manager.close()
         shutdown_logging()
 

@@ -71,6 +71,35 @@ class _FakeNtpcOpenDataClient:
         }
 
 
+class _FakeTaichungEbusClient:
+    def __init__(self) -> None:
+        self.payload_by_xno: dict[int, dict] = {}
+        self.name_to_xno: dict[str, int] = {}
+        self.requested_xnos: list[list[int]] = []
+
+    def route_name_to_xno(self) -> dict[str, int]:
+        return dict(self.name_to_xno)
+
+    def fetch_route_payload(self, xno: int) -> dict | None:
+        return self.payload_by_xno.get(xno)
+
+    def fetch_route_payloads(self, xnos) -> dict[int, dict]:
+        requested = [int(x) for x in xnos]
+        self.requested_xnos.append(requested)
+        return {xno: self.payload_by_xno[xno] for xno in requested if xno in self.payload_by_xno}
+
+
+class _FakeEtaCollector:
+    def __init__(self) -> None:
+        self.submitted: list[tuple[str, list[dict]]] = []
+
+    def wants(self, city: str) -> bool:
+        return True
+
+    def submit(self, city: str, routeid: str, items: list[dict], *, truncated: bool = False) -> None:
+        self.submitted.append((routeid, list(items)))
+
+
 class RealtimeBackfillTests(unittest.TestCase):
     def _gps_time(self, epoch_seconds: float) -> str:
         from datetime import datetime, timezone
@@ -163,13 +192,20 @@ class RealtimeBackfillTests(unittest.TestCase):
                     travel_times,
                 )
 
-    def _build_services(self) -> tuple[RealtimeService, RouteBusesService]:
+    def _build_services(
+        self,
+        *,
+        taichung_client=None,
+        eta_observations=None,
+    ) -> tuple[RealtimeService, RouteBusesService]:
         route_buses_service = RouteBusesService(self.settings, self.client)
         realtime_service = RealtimeService(
             self.settings,
             self.client,
             route_buses_service=route_buses_service,
             ntpc_opendata_client=self.ntpc_client,
+            taichung_ebus_client=taichung_client,
+            eta_observations=eta_observations,
         )
         return realtime_service, route_buses_service
 
@@ -219,7 +255,7 @@ class RealtimeBackfillTests(unittest.TestCase):
         service = RealtimeService(self.settings, self.client, empty_feed_monitor=monitor)
 
         service.get_snapshot("TXG307")
-        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 0)
+        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 0, fallback_covered=0)
 
         # Rows that no longer map onto the route leave users just as blank.
         monitor.reset_mock()
@@ -229,7 +265,7 @@ class RealtimeBackfillTests(unittest.TestCase):
             "EstimateTime": 120, "UpdateTime": datetime.now().astimezone().isoformat(),
         }]
         service.get_snapshot("TXG307")
-        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 0)
+        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 0, fallback_covered=0)
 
         monitor.reset_mock()
         service._cache.clear()
@@ -238,7 +274,7 @@ class RealtimeBackfillTests(unittest.TestCase):
             "EstimateTime": 120, "UpdateTime": datetime.now().astimezone().isoformat(),
         }]
         service.get_batch_snapshots(["TXG307"])
-        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 1)
+        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 1, fallback_covered=0)
 
         monitor.reset_mock()
         service._cache["TXG307"].expires_at = 0
@@ -718,6 +754,103 @@ class RealtimeBackfillTests(unittest.TestCase):
         self.assertIn("STOP1", stops)
         self.assertNotIn("STOP2", stops)
         self.assertEqual(self.ntpc_client.requested_routeids, [])
+
+    def _taichung_payload(self) -> dict:
+        def station(sid: str, node_id: str) -> dict:
+            return {"sid": sid, "goBack": 1, "node": {"id": node_id, "name": sid}}
+
+        def estimate(node_id: str, order: int, countdown: int, bus: str) -> dict:
+            return {"node": {
+                "id": node_id, "goBack": 1, "orderNo": order, "isSuspended": False,
+                "etas": [{"countdownTime": countdown, "busId": bus}],
+            }}
+
+        return {
+            "stations": {"edges": [
+                station("STOP1", "n1"), station("STOP2", "n2"), station("STOP3", "n3"),
+            ]},
+            "estimateTimes": {"edges": [
+                estimate("n1", 1, 45, "TB-0001"),
+                estimate("n2", 2, 120, "TB-0001"),
+            ]},
+            "buses": {"edges": []},
+        }
+
+    def _taichung_client(self) -> _FakeTaichungEbusClient:
+        client = _FakeTaichungEbusClient()
+        client.name_to_xno = {"307": 307}
+        client.payload_by_xno = {307: self._taichung_payload()}
+        return client
+
+    def test_uses_taichung_ebus_fallback_when_tdx_eta_empty(self) -> None:
+        routeid = "TXG307"
+        self.client.eta_payload_by_route[routeid] = []
+        taichung = self._taichung_client()
+
+        realtime_service, _ = self._build_services(taichung_client=taichung)
+        snapshot = realtime_service.get_snapshot(routeid, force_refresh=True)
+
+        path = next(path for path in snapshot["paths"] if path["pathid"] == 0)
+        stops = {stop["stopid"]: stop for stop in path["stops"]}
+        self.assertEqual(stops["STOP1"]["eta"], 45)
+        self.assertEqual(stops["STOP2"]["eta"], 120)
+        self.assertEqual(stops["STOP1"]["etas"][0]["source"], "taichung_ebus")
+        self.assertEqual(taichung.requested_xnos, [[307]])
+
+    def test_taichung_ebus_fallback_does_not_override_native_tdx_eta(self) -> None:
+        routeid = "TXG307"
+        self.client.eta_payload_by_route[routeid] = [{
+            "RouteUID": routeid,
+            "SubRouteUID": routeid,
+            "Direction": 0,
+            "StopID": "STOP1",
+            "EstimateTime": 120,
+            "UpdateTime": "2026-06-22T10:00:00+08:00",
+        }]
+        taichung = self._taichung_client()
+
+        realtime_service, _ = self._build_services(taichung_client=taichung)
+        snapshot = realtime_service.get_snapshot(routeid, force_refresh=True)
+
+        path = next(path for path in snapshot["paths"] if path["pathid"] == 0)
+        stops = {stop["stopid"]: stop for stop in path["stops"]}
+        self.assertIn("STOP1", stops)
+        self.assertEqual(stops["STOP1"]["etas"][0]["source"], "tdx")
+        self.assertEqual(taichung.requested_xnos, [])
+
+    def test_taichung_ebus_fallback_skips_when_disabled(self) -> None:
+        routeid = "TXG307"
+        object.__setattr__(self.settings, "taichung_fallback_enabled", False)
+        self.client.eta_payload_by_route[routeid] = []
+        taichung = self._taichung_client()
+
+        realtime_service, _ = self._build_services(taichung_client=taichung)
+        snapshot = realtime_service.get_snapshot(routeid, force_refresh=True)
+
+        path = next(path for path in snapshot["paths"] if path["pathid"] == 0)
+        stops = {stop["stopid"]: stop for stop in path["stops"]}
+        self.assertNotIn("STOP1", stops)
+        self.assertEqual(taichung.requested_xnos, [])
+
+    def test_taichung_fallback_does_not_feed_eta_observations(self) -> None:
+        routeid = "TXG307"
+        self.client.eta_payload_by_route[routeid] = []
+        taichung = self._taichung_client()
+        collector = _FakeEtaCollector()
+
+        realtime_service, _ = self._build_services(
+            taichung_client=taichung, eta_observations=collector,
+        )
+        snapshot = realtime_service.get_snapshot(routeid, force_refresh=True)
+
+        # The fallback did run (snapshot has eBus rows)...
+        path = next(path for path in snapshot["paths"] if path["pathid"] == 0)
+        stops = {stop["stopid"]: stop for stop in path["stops"]}
+        self.assertEqual(stops["STOP1"]["eta"], 45)
+        # ...but none of its synthetic rows reached the observation store.
+        for _routeid, items in collector.submitted:
+            for item in items:
+                self.assertNotEqual(item.get("_source"), "taichung_ebus")
 
     def test_does_not_backfill_on_first_seen_bus_only_snapshot(self) -> None:
         routeid = "TXG307"

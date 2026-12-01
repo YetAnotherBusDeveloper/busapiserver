@@ -27,6 +27,7 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 ### 多模式交通資料
 
 - 公車即時到站、車輛位置、路線站序、路線線型、班表與假日資訊
+- 台中即時到站備援：當 TDX 對台中整個縣市回空時，改由台中市 eBus GraphQL 端點補上到站資料（見[台中即時到站備援](#台中即時到站備援)）
 - 捷運（含台北、高雄、桃園等系統）路線、車站、到站看板、班距查詢
 - 台鐵（TRA）與高鐵（THSR）車站、時刻表、即時到站看板、列車位置、行車警示
 - YouBike 等公共自行車站點與鄰近站點查詢
@@ -69,7 +70,7 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 
 - **框架**：FastAPI、Uvicorn
 - **資料庫**：SQLite（靜態路線資料庫、應用程式資料庫各自獨立）
-- **主要資料來源**：[TDX 運輸資料流通服務](https://tdx.transportdata.tw/)、新北市政府開放資料（公車即時到站的輔助資料來源）
+- **主要資料來源**：[TDX 運輸資料流通服務](https://tdx.transportdata.tw/)、新北市政府開放資料（公車即時到站的輔助資料來源）、台中市 eBus GraphQL（台中即時到站備援）
 - **身份驗證**：Discord OAuth2、Google OAuth2 / Google Sign-In（含原生 Android／iOS）
 - **推播**：Firebase Cloud Messaging
 - **其他**：Cloudflare Tunnel（選用，供無公開 IP 的部署環境使用）
@@ -332,6 +333,26 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 | `REALTIME_EMPTY_ALERT_AFTER_SECONDS` | 某縣市的 ETA 刷新要連續沒有資料多久才通知；`0` 關閉 | `900` |
 
 TDX 可能整個縣市都回 `200 []`，但不會出錯（2026-10 高雄就這樣好幾天，最後是使用者回報才發現）。伺服器會檢查原本就在做的 ETA 刷新，不會額外打 TDX。某縣市在門檻時間內，每次刷新都沒有任何一筆對得上路線的資料，而且期間至少涵蓋 3 條不同路線，就通知一次；之後一拿到資料就再通知「已恢復」。單一路線本來就沒資料不會觸發。收到通知時，可以不加 `$filter` 直接查該縣市的 TDX ETA：也是 0 筆代表上游沒資料，有資料則代表我們的路線篩選或對映壞了。
+
+台中另有備援（見下節）：若 TDX 空、但備援正在供料，這則通知會降級為黃色「上游空、已切備援」的資訊級提示（使用者其實沒有看到空白）；若備援之後也補不上，才會升級成紅色「使用者看到空白」告警。
+
+### 台中即時到站備援
+
+TDX 的台中 ETA 曾在 2026-11/12 整整空白約 25 小時，所有台中路線的到站時間對使用者整片空白。為此新增一個被動備援來源：**台中市 eBus GraphQL**（`citybus.taichung.gov.tw/ebus/graphql`，即官方台中 Go App 使用的同一端點）。
+
+- 只在 TDX 對某路線「完全沒有可對應資料」時才啟用；TDX 有資料時**永遠優先**，備援不覆蓋。
+- 路線以「顯示名稱」對到 eBus 的整數路線 id（例：`105副 → 1051`）；站牌以 eBus 的 `sid` 直接對到本地 `stopid`；方向以站序比對回本地 `pathid`。
+- 同時補上車輛即時位置（`buses`），讓地圖與 backfill 在 TDX 空白時也能運作。
+- 備援資料標記 `_source=taichung_ebus`，**不會**寫入 ETA 觀測訓練集；任何備援失敗都被吞掉，不影響主流程。
+- 請求有每路線 TTL 快取與單次補量上限，避免整城空白時一次爆量打上游。
+
+| 變數 | 說明 | 預設值 |
+| --- | --- | --- |
+| `TAICHUNG_FALLBACK_ENABLED` | 啟用台中 eBus 備援 | `true` |
+| `TAICHUNG_EBUS_BASE_URL` | eBus GraphQL 端點 | `https://citybus.taichung.gov.tw/ebus/graphql` |
+| `TAICHUNG_EBUS_CACHE_TTL` | 每路線 payload 快取秒數 | `20` |
+| `TAICHUNG_EBUS_TIMEOUT` | 上游逾時秒數（未設時沿用 `TDX_REQUEST_TIMEOUT`） | `30` |
+| `TAICHUNG_EBUS_MAX_ROUTES_PER_REFRESH` | 單次刷新最多補幾條路線 | `60` |
 
 ### ETA 觀測資料收集（預設關閉）
 

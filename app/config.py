@@ -174,6 +174,20 @@ class Settings:
     # How long every ETA refresh for a city has to stay empty before alerting.
     # 0 turns the alert off.
     realtime_empty_alert_after_seconds: int = 900
+    # Taichung realtime ETA fallback (app/taichung_ebus.py). When TDX's
+    # Taichung ETA feed comes back empty for the whole city (2026-11/12), the
+    # realtime service keeps serving arrival times from the city's public eBus
+    # GraphQL feed instead of going blank. Only used for cities with no TDX
+    # rows; TDX always wins when it has data.
+    taichung_fallback_enabled: bool = True
+    taichung_ebus_base_url: str = "https://citybus.taichung.gov.tw/ebus/graphql"
+    # Per-route payload cache TTL; bounds upstream load to one fetch per route
+    # per TTL even under the app's ~10s polling.
+    taichung_ebus_cache_ttl: float = 20.0
+    taichung_ebus_timeout: int = 30
+    # Cap on how many routes a single refresh will backfill from eBus, so a
+    # city-wide outage cannot turn one request into hundreds of upstream calls.
+    taichung_ebus_max_routes_per_refresh: int = 60
     # Application database (auth, analytics, announcements, feedback, account
     # sync). Independent of the static route database so the weekly static sync
     # never touches it. When not provided, it defaults to "app.db" next to db_path.
@@ -316,6 +330,22 @@ class Settings:
             ),
             realtime_empty_alert_after_seconds=int(
                 os.getenv("REALTIME_EMPTY_ALERT_AFTER_SECONDS", "900")
+            ),
+            taichung_fallback_enabled=_env_bool(
+                os.getenv("TAICHUNG_FALLBACK_ENABLED"), True
+            ),
+            taichung_ebus_base_url=os.getenv(
+                "TAICHUNG_EBUS_BASE_URL",
+                "https://citybus.taichung.gov.tw/ebus/graphql",
+            ).strip(),
+            taichung_ebus_cache_ttl=float(
+                os.getenv("TAICHUNG_EBUS_CACHE_TTL", "20")
+            ),
+            taichung_ebus_timeout=int(
+                os.getenv("TAICHUNG_EBUS_TIMEOUT", os.getenv("TDX_REQUEST_TIMEOUT", "30"))
+            ),
+            taichung_ebus_max_routes_per_refresh=int(
+                os.getenv("TAICHUNG_EBUS_MAX_ROUTES_PER_REFRESH", "60")
             ),
             account_sync_max_favorites=int(
                 os.getenv("ACCOUNT_SYNC_MAX_FAVORITES", "25")

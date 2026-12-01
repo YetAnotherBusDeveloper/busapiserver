@@ -39,6 +39,7 @@ from app.db import (
 )
 from app.logging_utils import get_logger, setup_logging, shutdown_logging
 from app.ntpc_opendata import NtpcOpenDataClient
+from app.taichung_ebus import TaichungEbusClient
 from app.request_analytics import AnalyticsWriter, should_record_analytics
 from app.request_budget import request_budget
 from app.static_sync_control import StaticSyncCoordinator
@@ -213,6 +214,11 @@ async def lifespan(app: FastAPI):
     token_manager = TDXTokenManager(settings)
     tdx_client = TDXClient(settings, token_manager)
     ntpc_opendata_client = NtpcOpenDataClient(request_timeout=settings.tdx_request_timeout)
+    taichung_ebus_client = TaichungEbusClient(
+        base_url=settings.taichung_ebus_base_url,
+        request_timeout=settings.taichung_ebus_timeout,
+        cache_ttl_seconds=settings.taichung_ebus_cache_ttl,
+    )
     route_buses_service = RouteBusesService(settings, tdx_client)
     city_buses_service = CityBusesService(settings, tdx_client)
     eta_observations = build_collector(settings)
@@ -222,6 +228,7 @@ async def lifespan(app: FastAPI):
         route_buses_service=route_buses_service,
         ntpc_opendata_client=ntpc_opendata_client,
         eta_observations=eta_observations,
+        taichung_ebus_client=taichung_ebus_client,
     )
     scheduler_stop_event = threading.Event()
     static_sync_coordinator = StaticSyncCoordinator()
@@ -238,6 +245,7 @@ async def lifespan(app: FastAPI):
     app.state.token_manager = token_manager
     app.state.tdx_client = tdx_client
     app.state.ntpc_opendata_client = ntpc_opendata_client
+    app.state.taichung_ebus_client = taichung_ebus_client
     app.state.realtime_service = realtime_service
     app.state.route_buses_service = route_buses_service
     app.state.city_buses_service = city_buses_service
@@ -270,6 +278,7 @@ async def lifespan(app: FastAPI):
             await asyncio.to_thread(eta_observations.close)
         scheduler_thread.join(timeout=5)
         ntpc_opendata_client.close()
+        taichung_ebus_client.close()
         tdx_client.close()
         token_manager.close()
         # Settle the start task first: a tunnel that finished connecting during
