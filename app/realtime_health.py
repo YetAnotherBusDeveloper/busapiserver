@@ -81,20 +81,22 @@ class EmptyRealtimeMonitor:
         routeids: Iterable[str],
         item_count: int,
         *,
-        fallback_covered: int = 0,
+        fallback_covered_routeids: Iterable[str] = (),
     ) -> None:
         """Feed in one ETA refresh that returned a body (not a 304).
 
         ``item_count`` is the number of rows that mapped onto ``routeids``
-        (TDX rows only). ``fallback_covered`` is how many of the tracked routes
-        a fallback source (e.g. Taichung eBus) filled this same refresh. When
-        it is > 0 users are not seeing blanks, so the "blank for users" alert is
-        downgraded to a single informational "serving fallback" notice.
+        (TDX rows only). ``fallback_covered_routeids`` are the routes a fallback
+        source (e.g. Taichung eBus) filled this same refresh. A fully-covered
+        blank refresh is downgraded to one informational "serving fallback"
+        notice; a partially-covered one still raises the real blank alert,
+        because riders on the uncovered routes still see nothing.
         """
         if not self.enabled:
             return
 
         now = self._clock()
+        covered = set(fallback_covered_routeids)
         event: RealtimeFeedEvent | None = None
         with self._lock:
             if item_count > 0:
@@ -107,8 +109,9 @@ class EmptyRealtimeMonitor:
                         recovered_at=int(now),
                     )
             else:
+                this_routes = set(routeids)
                 streak = self._streaks.setdefault(city, _EmptyStreak(since=now))
-                for routeid in routeids:
+                for routeid in this_routes:
                     if len(streak.routeids) >= _MAX_TRACKED_ROUTES:
                         break
                     streak.routeids.add(routeid)
@@ -117,8 +120,10 @@ class EmptyRealtimeMonitor:
                     and len(streak.routeids) >= MIN_EMPTY_ROUTES
                 )
                 if threshold_met:
-                    if fallback_covered > 0:
-                        # Users are not blank; post one informational notice.
+                    uncovered = this_routes - covered
+                    if covered and not uncovered:
+                        # Fallback covers every route refreshed this tick: users
+                        # are not blank, so post one informational notice.
                         if not streak.info_alerted and not streak.red_alerted:
                             streak.info_alerted = True
                             event = RealtimeFeedEvent(
@@ -126,16 +131,18 @@ class EmptyRealtimeMonitor:
                                 empty_since=int(streak.since),
                                 route_count=len(streak.routeids),
                                 served_by_fallback=True,
-                                fallback_route_count=fallback_covered,
+                                fallback_route_count=len(covered),
                             )
                     elif not streak.red_alerted:
-                        # Fallback is not covering (or absent): real blank alert.
-                        # Escalates over an earlier informational notice.
+                        # Some (or all) routes are still blank for users: real
+                        # blank alert. Escalates over an earlier informational
+                        # notice; a partial fallback must not mask the blanks.
                         streak.red_alerted = True
                         event = RealtimeFeedEvent(
                             city=city,
                             empty_since=int(streak.since),
                             route_count=len(streak.routeids),
+                            fallback_route_count=len(covered),
                         )
 
         if event is None:

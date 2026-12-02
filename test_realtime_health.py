@@ -162,13 +162,13 @@ class EmptyRealtimeMonitorTests(unittest.TestCase):
 
     def test_fallback_covered_downgrades_to_one_info_notice(self) -> None:
         monitor = self._monitor()
-        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered=3)
+        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered_routeids={"TXG1", "TXG2", "TXG3"})
         self._at(900)
         # At the threshold, fallback covers the city -> informational notice.
-        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=3)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered_routeids={"TXG1", "TXG2", "TXG3"})
         self._at(1800)
         # Further covered ticks must not repeat the notice.
-        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=3)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered_routeids={"TXG1", "TXG2", "TXG3"})
 
         self.assertEqual(
             self.events,
@@ -183,14 +183,14 @@ class EmptyRealtimeMonitorTests(unittest.TestCase):
 
     def test_fallback_stopping_escalates_info_to_red_alert(self) -> None:
         monitor = self._monitor()
-        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered=3)
+        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered_routeids={"TXG1", "TXG2", "TXG3"})
         self._at(900)
-        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=3)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered_routeids={"TXG1", "TXG2", "TXG3"})
         # Fallback now fails to cover -> users blank -> escalate to red alert.
         self._at(1000)
-        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=0)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered_routeids=set())
         self._at(1100)
-        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=0)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered_routeids=set())
 
         self.assertEqual(
             [e.served_by_fallback for e in self.events],
@@ -198,11 +198,26 @@ class EmptyRealtimeMonitorTests(unittest.TestCase):
         )
         self.assertIsNone(self.events[1].recovered_at)
 
+    def test_partial_coverage_still_raises_the_blank_alert(self) -> None:
+        monitor = self._monitor()
+        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0)
+        self._at(900)
+        # Fallback covers only TXG1; TXG2/TXG3 stay blank for riders, so this
+        # must be the real "blank" alert, not the informational notice.
+        monitor.record(
+            "Taichung", ["TXG1", "TXG2", "TXG3"], 0,
+            fallback_covered_routeids={"TXG1"},
+        )
+        self.assertEqual(len(self.events), 1)
+        self.assertFalse(self.events[0].served_by_fallback)
+        self.assertIsNone(self.events[0].recovered_at)
+        self.assertEqual(self.events[0].route_count, 3)
+
     def test_recovery_reported_after_info_notice(self) -> None:
         monitor = self._monitor()
-        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered=3)
+        monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered_routeids={"TXG1", "TXG2", "TXG3"})
         self._at(900)
-        monitor.record("Taichung", ["TXG1"], 0, fallback_covered=3)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered_routeids={"TXG1", "TXG2", "TXG3"})
         self._at(1200)
         monitor.record("Taichung", ["TXG1"], 50)  # TDX data back
 

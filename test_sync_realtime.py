@@ -15,7 +15,11 @@ from fastapi.testclient import TestClient
 from app.api import routes
 from app.config import Settings
 from app.db import get_connection, init_db
-from app.sync_realtime import RealtimeService, RouteBusesService
+from app.sync_realtime import (
+    RealtimeService,
+    RouteBusesService,
+    _extract_and_store_eta_travel_times,
+)
 from app.tdx_client import TDXJSONResponse
 
 
@@ -255,7 +259,7 @@ class RealtimeBackfillTests(unittest.TestCase):
         service = RealtimeService(self.settings, self.client, empty_feed_monitor=monitor)
 
         service.get_snapshot("TXG307")
-        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 0, fallback_covered=0)
+        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 0, fallback_covered_routeids=set())
 
         # Rows that no longer map onto the route leave users just as blank.
         monitor.reset_mock()
@@ -265,7 +269,7 @@ class RealtimeBackfillTests(unittest.TestCase):
             "EstimateTime": 120, "UpdateTime": datetime.now().astimezone().isoformat(),
         }]
         service.get_snapshot("TXG307")
-        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 0, fallback_covered=0)
+        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 0, fallback_covered_routeids=set())
 
         monitor.reset_mock()
         service._cache.clear()
@@ -274,7 +278,7 @@ class RealtimeBackfillTests(unittest.TestCase):
             "EstimateTime": 120, "UpdateTime": datetime.now().astimezone().isoformat(),
         }]
         service.get_batch_snapshots(["TXG307"])
-        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 1, fallback_covered=0)
+        monitor.record.assert_called_once_with("Taichung", ["TXG307"], 1, fallback_covered_routeids=set())
 
         monitor.reset_mock()
         service._cache["TXG307"].expires_at = 0
@@ -451,7 +455,10 @@ class RealtimeBackfillTests(unittest.TestCase):
                 early = executor.submit(service.get_snapshot, "TXG307", prefer_cached=True)
                 preview = early.result(timeout=1)
                 self.assertTrue(preview["partial"])
-                self.assertEqual(preview["paths"][0]["stops"][0]["eta"], 120)
+                # UpdateTime is real "now", so the adjusted ETA may lose a
+                # second of processing drift under load; the point is that the
+                # cold native ETA is already there before buses complete.
+                self.assertIn(preview["paths"][0]["stops"][0]["eta"], (119, 120))
                 self.assertTrue(started.wait(1))
                 self.assertEqual(service.get_snapshot("TXG307", prefer_cached=True), preview)
                 self.assertEqual(fetch_eta.call_count, 1)
@@ -851,6 +858,120 @@ class RealtimeBackfillTests(unittest.TestCase):
         for _routeid, items in collector.submitted:
             for item in items:
                 self.assertNotEqual(item.get("_source"), "taichung_ebus")
+
+    def _taichung_payload_with_countdown(self, countdown: int) -> dict:
+        return {
+            "stations": {"edges": [
+                {"sid": "STOP1", "goBack": 1, "node": {"id": "n1", "name": "STOP1"}},
+                {"sid": "STOP2", "goBack": 1, "node": {"id": "n2", "name": "STOP2"}},
+            ]},
+            "estimateTimes": {"edges": [
+                {"node": {"id": "n1", "goBack": 1, "orderNo": 1, "isSuspended": False,
+                          "etas": [{"countdownTime": countdown, "busId": "TB-0001"}]}},
+            ]},
+            "buses": {"edges": []},
+        }
+
+    def test_tdx_304_still_refreshes_taichung_fallback(self) -> None:
+        routeid = "TXG307"
+        self.client.eta_payload_by_route[routeid] = []
+        taichung = self._taichung_client()
+        realtime_service, _ = self._build_services(taichung_client=taichung)
+
+        first = realtime_service.get_snapshot(routeid, force_refresh=True)
+        first_stop = next(
+            s for p in first["paths"] if p["pathid"] == 0 for s in p["stops"] if s["stopid"] == "STOP1"
+        )
+        self.assertEqual(first_stop["eta"], 45)
+
+        # eBus now reports 6s; TDX answers "not modified" (304).
+        taichung.payload_by_xno[307] = self._taichung_payload_with_countdown(6)
+        realtime_service._cache[routeid].expires_at = 0
+        with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                          return_value=TDXJSONResponse(None, 304, None)):
+            second = realtime_service.get_snapshot(routeid)
+        second_stop = next(
+            s for p in second["paths"] if p["pathid"] == 0 for s in p["stops"] if s["stopid"] == "STOP1"
+        )
+        self.assertEqual(second_stop["eta"], 6)
+
+    def test_fallback_serves_requested_route_before_cap(self) -> None:
+        self._seed_route("TXG308")
+        with get_connection(self.db_path) as connection, connection:
+            connection.execute("UPDATE routes SET name = '308' WHERE routeid = ?", ("TXG308",))
+        object.__setattr__(self.settings, "taichung_ebus_max_routes_per_refresh", 1)
+        taichung = self._taichung_client()
+        taichung.name_to_xno = {"307": 307, "308": 308}
+        taichung.payload_by_xno = {307: self._taichung_payload(), 308: self._taichung_payload()}
+        service, _ = self._build_services(taichung_client=taichung)
+
+        static_routes = {
+            rid: service._load_static_route(rid) for rid in ("TXG307", "TXG308")
+        }
+        items_by_route: dict[str, list[dict]] = {"TXG307": [], "TXG308": []}
+        buses_by_route: dict[str, list[dict]] = {"TXG307": [], "TXG308": []}
+        covered = service._apply_taichung_eta_fallback(
+            "Taichung", static_routes, items_by_route, buses_by_route,
+            priority_routeids=["TXG308"],
+        )
+        self.assertEqual(covered, {"TXG308"})
+        self.assertEqual(taichung.requested_xnos, [[308]])
+
+    def test_single_route_ebus_positions_seed_map_when_tdx_gps_fails(self) -> None:
+        routeid = "TXG307"
+        self.client.eta_payload_by_route[routeid] = []
+
+        def gps_timeout(city, rid):
+            raise RuntimeError("gps timeout")
+
+        self.client.fetch_realtime_by_frequency = gps_timeout  # type: ignore[assignment]
+        taichung = self._taichung_client()
+        taichung.payload_by_xno[307] = {
+            "stations": {"edges": [
+                {"sid": "STOP1", "goBack": 1, "node": {"id": "n1", "name": "STOP1"}},
+            ]},
+            "estimateTimes": {"edges": [
+                {"node": {"id": "n1", "goBack": 1, "orderNo": 1, "isSuspended": False,
+                          "etas": [{"countdownTime": 30, "busId": "TB-0001"}]}},
+            ]},
+            "buses": {"edges": [
+                {"goBack": 1, "node": {"id": "TB-0001", "lat": 24.1, "lon": 120.6,
+                                       "dataTime": "1764550336", "status": 0}},
+            ]},
+        }
+        service, buses_service = self._build_services(taichung_client=taichung)
+        static_route = service._load_static_route(routeid)
+        service._get_single_route_snapshot(routeid, static_route, force_refresh=True)
+
+        cached = buses_service._get_cached(routeid)
+        self.assertIsNotNone(cached)
+        self.assertTrue(any(bus.get("id") == "TB-0001" for bus in cached))
+
+    def test_estimated_rows_do_not_teach_segment_travel_times(self) -> None:
+        service, _ = self._build_services()
+        static_route = service._load_static_route("TXG307")
+        snapshot = {
+            "routeid": "TXG307", "updated_at": 0, "eta_reference_at": 0,
+            "paths": [{"pathid": 0, "stops": [
+                {"stopid": "STOP1", "etas": [
+                    {"plate": "P1", "eta": 10, "is_arriving": False,
+                     "source": "taichung_ebus", "estimated": True}]},
+                {"stopid": "STOP2", "etas": [
+                    {"plate": "P1", "eta": 610, "is_arriving": False,
+                     "source": "taichung_ebus", "estimated": True}]},
+            ]}],
+        }
+        _extract_and_store_eta_travel_times(snapshot, static_route, self.db_path)
+
+        with get_connection(self.db_path) as connection:
+            row = connection.execute(
+                "SELECT avg_seconds, sample_count FROM stop_travel_times "
+                "WHERE routeid=? AND direction=0 AND from_seq=1 AND to_seq=2 AND source='eta'",
+                ("TXG307",),
+            ).fetchone()
+        # Seeded 60s / 4 samples must be untouched by the estimated (600s) pair.
+        self.assertEqual(row["avg_seconds"], 60.0)
+        self.assertEqual(row["sample_count"], 4)
 
     def test_does_not_backfill_on_first_seen_bus_only_snapshot(self) -> None:
         routeid = "TXG307"

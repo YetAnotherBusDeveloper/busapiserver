@@ -4,6 +4,9 @@ import unittest
 from datetime import datetime
 
 from datetime import timedelta, timezone
+from unittest.mock import patch
+
+import requests
 
 from app.taichung_ebus import (
     TAICHUNG_EBUS_SOURCE,
@@ -137,6 +140,51 @@ class BuildEtaItemsTests(unittest.TestCase):
         self.assertEqual(build_eta_items("TXG1", static, None), [])
         self.assertEqual(build_eta_items("TXG1", static, {}), [])
 
+    def test_live_countdown_carries_fetch_reference_time(self) -> None:
+        # A cached payload keeps its original _fetched_at; the emitted row must
+        # carry SrcUpdateTime so downstream subtracts elapsed time instead of
+        # replaying the same countdown with a fresh reference (backwards jump).
+        static = _static_route({0: ["A"]})
+        base_ts = 1_000_000
+        payload = _payload(
+            stations=[_station("A", "nA", 1)],
+            estimates=[_estimate("nA", 1, 1, etas=[{"countdownTime": 45, "busId": "B1"}])],
+        )
+        payload["_fetched_at"] = base_ts
+        item = build_eta_items("TXG1", static, payload, now_ts=base_ts + 16)[0]
+        self.assertEqual(item["EstimateTime"], 45)
+        self.assertEqual(item["SrcUpdateTime"], datetime.fromtimestamp(base_ts, tz=timezone.utc).isoformat())
+        # Served 16s after capture, the pipeline can recover the true 29s.
+        src_ts = datetime.fromisoformat(item["SrcUpdateTime"]).timestamp()
+        self.assertEqual(item["EstimateTime"] - int((base_ts + 16) - src_ts), 29)
+
+    def test_eta_time_far_ahead_is_capped_and_does_not_drop_route(self) -> None:
+        static = _static_route({0: ["A", "B"]})
+        noon = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        payload = _payload(
+            stations=[_station("A", "nA", 1), _station("B", "nB", 1)],
+            estimates=[
+                # 10:00 at noon is ~22h ahead: an etaTime with no cap used to
+                # leak as 79,200s. It must be dropped, but only this row.
+                _estimate("nA", 1, 1, etas=[{"etaTime": "10:00"}]),
+                _estimate("nB", 1, 2, etas=[{"countdownTime": 30, "busId": "B1"}]),
+            ],
+        )
+        items = build_eta_items("TXG1", static, payload, now_ts=int(noon.timestamp()))
+        by_stop = {i["StopID"]: i for i in items}
+        self.assertNotIn("A", by_stop)
+        self.assertEqual(by_stop["B"]["EstimateTime"], 30)
+
+    def test_come_time_24_00_is_safe_and_capped(self) -> None:
+        static = _static_route({0: ["A"]})
+        noon = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        payload = _payload(
+            stations=[_station("A", "nA", 1)],
+            estimates=[_estimate("nA", 1, 1, comeTime="24:00")],
+        )
+        # No ValueError; 12h ahead exceeds the horizon so it is simply dropped.
+        self.assertEqual(build_eta_items("TXG1", static, payload, now_ts=int(noon.timestamp())), [])
+
 
 class BuildBusItemsTests(unittest.TestCase):
     def test_maps_plate_position_and_direction(self) -> None:
@@ -156,6 +204,29 @@ class BuildBusItemsTests(unittest.TestCase):
         self.assertEqual(items[0]["BusPosition"], {"PositionLat": 24.1, "PositionLon": 120.6})
         self.assertEqual(items[0]["Direction"], 0)
 
+    def test_opposite_directions_never_share_a_pathid(self) -> None:
+        # goBack 1's stop order matches pathid 1; goBack 2 has no order to score
+        # by. The old default mapped goBack 2 to sorted_pathids[1] == 1 as well,
+        # putting both directions on one path. It must take the unused pathid 0.
+        static = _static_route({0: ["A", "B", "C"], 1: ["C", "B", "A"]})
+        payload = _payload(
+            stations=[
+                _station("C", "nC", 1), _station("B", "nB", 1), _station("A", "nA", 1),
+                _station("A", "mA", 2), _station("B", "mB", 2), _station("C", "mC", 2),
+            ],
+            estimates=[
+                _estimate("nC", 1, 1), _estimate("nB", 1, 2), _estimate("nA", 1, 3),
+            ],
+            buses=[{"goBack": 2, "node": {
+                "id": "BUS-2", "lat": 24.1, "lon": 120.6, "dataTime": "1764550336", "status": 0,
+            }}],
+        )
+        items = build_bus_items("TXG1", static, payload)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["PlateNumb"], "BUS-2")
+        self.assertNotEqual(items[0]["Direction"], 1)
+        self.assertEqual(items[0]["Direction"], 0)
+
 
 class MinutesUntilEtaTimeTests(unittest.TestCase):
     def test_parses_and_handles_midnight(self) -> None:
@@ -164,6 +235,13 @@ class MinutesUntilEtaTimeTests(unittest.TestCase):
         self.assertEqual(_minutes_until_eta_time("23:55", now), 300)
         self.assertIsNone(_minutes_until_eta_time("bogus", now))
         self.assertIsNone(_minutes_until_eta_time(None, now))
+
+    def test_accepts_24_00_and_rejects_invalid_without_raising(self) -> None:
+        now = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+        # "24:00" means the coming midnight, never a ValueError.
+        self.assertEqual(_minutes_until_eta_time("24:00", now), 12 * 3600)
+        self.assertIsNone(_minutes_until_eta_time("24:30", now))
+        self.assertIsNone(_minutes_until_eta_time("25:00", now))
 
 
 class _FakeResponse:
@@ -227,6 +305,36 @@ class TaichungEbusClientTests(unittest.TestCase):
         client.fetch_route_payload = fake_fetch  # type: ignore[assignment]
         result = client.fetch_route_payloads([1, 2, 3])
         self.assertEqual(set(result), {1, 3})
+
+    def test_fetch_route_payloads_keeps_earlier_routes_when_budget_runs_out(self) -> None:
+        # One exhausted budget must not discard the routes already fetched.
+        client = TaichungEbusClient()
+        client.fetch_route_payload = lambda xno: {"id": str(xno)}  # type: ignore[assignment]
+        calls = {"n": 0}
+
+        def fake_remaining():
+            calls["n"] += 1
+            if calls["n"] > 2:
+                raise requests.Timeout("Upstream request budget exhausted")
+            return 1.0
+
+        with patch("app.taichung_ebus.remaining_seconds", side_effect=fake_remaining):
+            result = client.fetch_route_payloads([1, 2, 3])
+        self.assertEqual(set(result), {1, 2})
+
+    def test_cached_route_not_found_is_not_refetched(self) -> None:
+        client = TaichungEbusClient()
+        calls = {"n": 0}
+
+        def fake_graphql(query):
+            calls["n"] += 1
+            return {"route": None}
+
+        client._graphql = fake_graphql  # type: ignore[assignment]
+        self.assertIsNone(client.fetch_route_payload(999))
+        self.assertIsNone(client.fetch_route_payload(999))
+        # The null result is cached (not re-read as a miss): one upstream call.
+        self.assertEqual(calls["n"], 1)
 
     def test_graphql_raises_on_error_payload(self) -> None:
         client = TaichungEbusClient()

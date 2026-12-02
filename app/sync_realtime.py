@@ -11,7 +11,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from pathlib import Path
 
 import requests
@@ -806,6 +806,11 @@ def _extract_and_store_eta_travel_times(
                     continue
                 if eta_entry.get("source") == BACKFILL_BUSES_SOURCE:
                     continue
+                # Schedule-derived estimates (eBus comeTime) are not real
+                # observations; learning from them inflates the travel-time
+                # averages. Only live countdowns teach the segment model.
+                if eta_entry.get("estimated"):
+                    continue
                 plate = _normalize_plate(eta_entry.get("plate"))
                 eta_val = _to_int_or_none(eta_entry.get("eta"))
                 if plate is None or eta_val is None:
@@ -1129,6 +1134,12 @@ class RealtimeService:
         self._background_refresh_lock = threading.Lock()
         self._eta_first_loads: dict[str, _EtaFirstLoad] = {}
         self._eta_first_lock = threading.Lock()
+        # Routes whose last non-304 TDX refresh produced no rows, keyed by the
+        # batched resource key. On a later 304 we still poke eBus for exactly
+        # these routes, so the fallback keeps refreshing under its own TTL even
+        # though TDX says "unchanged".
+        self._tdx_missing_routes: dict[str, set[str]] = {}
+        self._missing_routes_lock = threading.Lock()
 
     @realtime_budget
     def get_snapshot(
@@ -1487,7 +1498,9 @@ class RealtimeService:
         static_routes: dict[str, dict[str, Any]],
         items_by_route: dict[str, list[dict[str, Any]]],
         buses_by_route: dict[str, list[dict[str, Any]]],
-    ) -> int:
+        *,
+        priority_routeids: Iterable[str] = (),
+    ) -> set[str]:
         """Fill Taichung routes that TDX returned nothing for, from eBus.
 
         Mirrors ``_apply_ntpc_eta_fallback``: only routes with no TDX rows are
@@ -1496,18 +1509,25 @@ class RealtimeService:
         store. Any failure is swallowed — a broken fallback must never turn a
         working-but-empty TDX response into an error.
 
-        Returns the number of routes the fallback filled, so the caller can pass
-        it to ``EmptyRealtimeMonitor.record`` and downgrade the blank-city alert.
+        Returns the set of routeids the fallback actually filled. The caller
+        passes it to ``EmptyRealtimeMonitor.record`` so partial coverage still
+        lets the still-blank routes escalate the alert. ``priority_routeids``
+        (e.g. the route the user is waiting on) are served before the per-refresh
+        cap trims the list, so one requested route never starves behind the
+        alphabetically-first missing routes.
         """
         client = self.taichung_ebus_client
         if city != "Taichung" or client is None or not self.settings.taichung_fallback_enabled:
-            return 0
+            return set()
 
         missing = [routeid for routeid in static_routes if not items_by_route.get(routeid)]
         if not missing:
-            return 0
-        missing.sort()
-        capped = missing[: max(0, self.settings.taichung_ebus_max_routes_per_refresh)]
+            return set()
+        missing_set = set(missing)
+        priority = [rid for rid in priority_routeids if rid in missing_set]
+        priority_set = set(priority)
+        ordered = priority + sorted(rid for rid in missing if rid not in priority_set)
+        capped = ordered[: max(0, self.settings.taichung_ebus_max_routes_per_refresh)]
         if len(missing) > len(capped):
             LOGGER.info(
                 "taichung ebus fallback capped city=%s missing=%s capped=%s",
@@ -1518,7 +1538,7 @@ class RealtimeService:
             name_to_xno = client.route_name_to_xno()
         except Exception:
             LOGGER.warning("taichung ebus route index unavailable; skipping fallback")
-            return 0
+            return set()
 
         xno_by_route: dict[str, int] = {}
         for routeid in capped:
@@ -1529,7 +1549,7 @@ class RealtimeService:
             LOGGER.info(
                 "taichung ebus fallback found no route mapping missing=%s", len(capped),
             )
-            return 0
+            return set()
 
         try:
             payloads = client.fetch_route_payloads(xno_by_route.values())
@@ -1537,10 +1557,10 @@ class RealtimeService:
             LOGGER.warning(
                 "taichung ebus fallback fetch failed routes=%s", len(xno_by_route),
             )
-            return 0
+            return set()
 
         now_ts = int(time.time())
-        covered = 0
+        covered: set[str] = set()
         filled_rows = 0
         for routeid, xno in xno_by_route.items():
             payload = payloads.get(xno)
@@ -1554,7 +1574,7 @@ class RealtimeService:
                 continue
             if eta_items:
                 items_by_route[routeid].extend(eta_items)
-                covered += 1
+                covered.add(routeid)
                 filled_rows += len(eta_items)
             # Best-effort live bus positions so the map/backfill keep working.
             if not buses_by_route.get(routeid):
@@ -1568,9 +1588,91 @@ class RealtimeService:
         if covered:
             LOGGER.info(
                 "taichung ebus fallback served city=%s routes=%s rows=%s missing=%s",
-                city, covered, filled_rows, len(missing),
+                city, len(covered), filled_rows, len(missing),
             )
         return covered
+
+    def _remember_tdx_missing(self, resource_key: str, static_routes: dict[str, Any], items_by_route: dict[str, list[dict[str, Any]]]) -> None:
+        """Record which routes TDX left blank so a later 304 can still fall back."""
+        missing_now = {rid for rid in static_routes if not items_by_route.get(rid)}
+        with self._missing_routes_lock:
+            if missing_now:
+                self._tdx_missing_routes[resource_key] = missing_now
+            else:
+                self._tdx_missing_routes.pop(resource_key, None)
+
+    def _store_travel_times_for_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        static_route: dict[str, Any],
+        schedule_travel_time_update: Callable[[Callable[[], None]], None] | None,
+    ) -> None:
+        if schedule_travel_time_update is None:
+            _extract_and_store_eta_travel_times(snapshot, static_route, self.settings.db_path)
+            return
+
+        def persist(result: dict[str, Any] = snapshot, route: dict[str, Any] = static_route) -> None:
+            try:
+                _extract_and_store_eta_travel_times(result, route, self.settings.db_path)
+            except Exception:
+                LOGGER.exception("deferred ETA travel times failed routeid=%s", result["routeid"])
+
+        schedule_travel_time_update(persist)
+
+    def _refresh_fallback_on_not_modified(
+        self,
+        city: str,
+        static_routes: dict[str, dict[str, Any]],
+        resource_key: str,
+        schedule_travel_time_update: Callable[[Callable[[], None]], None] | None,
+    ) -> set[str]:
+        """On a TDX 304, refresh eBus for routes the last 304-free pass left blank.
+
+        TDX 304 means "the whole response is unchanged" — but our eBus fallback
+        has its own, usually much shorter, TTL. Without this, a route served only
+        by eBus would freeze at its first value until TDX next returns 200, so a
+        schedule/live change on eBus would never reach riders. Only the routes
+        remembered as TDX-missing are re-pulled, each only if eBus actually
+        returns rows, so a failed eBus fetch never blanks a good cached route.
+
+        Returns the routeids rebuilt from fallback (caller revalidates the rest).
+        """
+        if not (city == "Taichung" and self.settings.taichung_fallback_enabled):
+            return set()
+        if self.taichung_ebus_client is None:
+            return set()
+        with self._missing_routes_lock:
+            remembered = set(self._tdx_missing_routes.get(resource_key, set()))
+        if not remembered:
+            return set()
+        taichung_static = {
+            rid: static_routes[rid]
+            for rid in remembered
+            if rid in static_routes
+        }
+        if not taichung_static:
+            return set()
+        items_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        buses_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        covered = self._apply_taichung_eta_fallback(city, taichung_static, items_by_route, buses_by_route)
+        rebuilt: set[str] = set()
+        for routeid, static_route in taichung_static.items():
+            if routeid not in covered:
+                continue
+            buses = _build_buses_payload(buses_by_route.get(routeid, []))
+            if buses and self.route_buses_service is not None:
+                self.route_buses_service.seed_cache(routeid, buses)
+            snapshot = self._build_snapshot(
+                routeid, static_route, items_by_route.get(routeid, []), realtime_buses=buses,
+            )
+            self._set_cached(routeid, snapshot)
+            self._store_travel_times_for_snapshot(snapshot, static_route, schedule_travel_time_update)
+            rebuilt.add(routeid)
+        if rebuilt:
+            LOGGER.info(
+                "taichung ebus fallback refreshed on TDX 304 city=%s routes=%s", city, len(rebuilt),
+            )
+        return rebuilt
 
     def _refresh_city_cache_for_routes(
         self,
@@ -1625,7 +1727,12 @@ class RealtimeService:
                 city,
                 len(effective_routeids),
             )
+            rebuilt = self._refresh_fallback_on_not_modified(
+                city, static_routes, resource_key, None,
+            )
             for routeid, snapshot in stale_snapshots.items():
+                if routeid in rebuilt:
+                    continue
                 if snapshot is not None:
                     self._revalidate_cached(routeid)
             return
@@ -1648,6 +1755,7 @@ class RealtimeService:
         # Count TDX rows only, before any fallback pads items_by_route: the
         # monitor must still see "TDX empty" even when a fallback covers it.
         tdx_item_count = sum(len(items) for items in items_by_route.values())
+        self._remember_tdx_missing(resource_key, static_routes, items_by_route)
 
         buses_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in (buses_response.payload if buses_response is not None else []) or []:
@@ -1659,12 +1767,14 @@ class RealtimeService:
             city, static_routes, items_by_route, buses_by_route,
         )
         self.empty_feed_monitor.record(
-            city, effective_routeids, tdx_item_count, fallback_covered=taichung_covered,
+            city, effective_routeids, tdx_item_count, fallback_covered_routeids=taichung_covered,
         )
 
         for routeid, static_route in static_routes.items():
             buses = _build_buses_payload(buses_by_route.get(routeid, []))
-            if buses_response is not None and buses_response.status_code == 200 and self.route_buses_service is not None:
+            if self.route_buses_service is not None and (
+                buses or (buses_response is not None and buses_response.status_code == 200)
+            ):
                 self.route_buses_service.seed_cache(routeid, buses)
             snapshot = self._build_snapshot(
                 routeid,
@@ -1728,7 +1838,12 @@ class RealtimeService:
                 "realtime refresh timing city=%s routes=%s status=304 eta_stage_ms=%.1f",
                 city, len(effective_routeids), (eta_done_at - started_at) * 1000,
             )
+            rebuilt = self._refresh_fallback_on_not_modified(
+                city, static_routes, resource_key, schedule_travel_time_update,
+            )
             for routeid, snapshot in stale_snapshots.items():
+                if routeid in rebuilt:
+                    continue
                 if snapshot is not None:
                     self._revalidate_cached(routeid)
             return
@@ -1751,6 +1866,7 @@ class RealtimeService:
         # rows we can no longer map leaves users just as blank as answering [].
         # Measured before any fallback pads items_by_route (see record below).
         tdx_item_count = sum(len(items) for items in items_by_route.values())
+        self._remember_tdx_missing(resource_key, static_routes, items_by_route)
         self._observe_eta(city, items_by_route, truncated=bool(getattr(response, "truncated", False)))
 
         if on_eta_ready is not None and items_by_route.get(requested_routeid):
@@ -1781,14 +1897,17 @@ class RealtimeService:
         self._apply_ntpc_eta_fallback(city, static_routes, items_by_route, buses_by_route)
         taichung_covered = self._apply_taichung_eta_fallback(
             city, static_routes, items_by_route, buses_by_route,
+            priority_routeids=[requested_routeid],
         )
         self.empty_feed_monitor.record(
-            city, effective_routeids, tdx_item_count, fallback_covered=taichung_covered,
+            city, effective_routeids, tdx_item_count, fallback_covered_routeids=taichung_covered,
         )
 
         for routeid, static_route in static_routes.items():
             buses = _build_buses_payload(buses_by_route.get(routeid, []))
-            if buses_response is not None and buses_response.status_code == 200 and self.route_buses_service is not None:
+            if self.route_buses_service is not None and (
+                buses or (buses_response is not None and buses_response.status_code == 200)
+            ):
                 self.route_buses_service.seed_cache(routeid, buses)
             snapshot = self._build_snapshot(
                 routeid,
@@ -1888,7 +2007,11 @@ class RealtimeService:
                 except Exception:
                     LOGGER.warning("taichung ebus single-route fallback failed routeid=%s", routeid)
             snapshot = self._build_snapshot(routeid, static_route, items, realtime_buses=buses)
-            if fetched_buses and self.route_buses_service is not None:
+            # Seed the map cache when TDX gave positions OR the eBus fallback
+            # did. Previously a TDX GPS timeout left ``fetched_buses`` False and
+            # skipped seeding, so a route whose ETA came from eBus still had an
+            # empty map and /realtime/buses re-queried the dead TDX feed.
+            if self.route_buses_service is not None and (fetched_buses or buses):
                 self.route_buses_service.seed_cache(routeid, buses)
         except Exception:
             stale = self._get_cached(routeid, allow_expired=True)

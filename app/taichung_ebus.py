@@ -32,10 +32,8 @@ from typing import Any, Iterable
 import threading
 import time
 import unicodedata
-import warnings
 
 import requests
-from urllib3.exceptions import InsecureRequestWarning
 
 from app.logging_utils import get_logger
 from app.request_budget import remaining_seconds, request_timeout
@@ -68,6 +66,12 @@ except Exception:  # pragma: no cover
     # fallback when the platform has no tz database (e.g. Windows without tzdata)
     # — critically, it must NOT be UTC, or every scheduled ETA would be 8h off.
     _TAIPEI_TZ = timezone(timedelta(hours=8))
+
+
+# Cache sentinel: distinguishes "no entry" from "entry whose value is None" (a
+# route that genuinely does not exist). Without it a cached ``route: null``
+# answer is re-read as a miss and re-fetched on every refresh.
+_MISS = object()
 
 
 @dataclass
@@ -106,7 +110,7 @@ class TaichungEbusClient:
         """Raw payload for one route: {stations, estimateTimes, buses}."""
         cache_key = f"route:{xno}"
         cached = self._get_cached(cache_key)
-        if cached is not None:
+        if cached is not _MISS:
             return cached
 
         query = (
@@ -128,6 +132,9 @@ class TaichungEbusClient:
         if not isinstance(route, dict):
             self._put_cached(cache_key, None)
             return None
+        # Remember when this snapshot was captured so a cache hit can keep the
+        # countdowns counting down instead of jumping back on every rebuild.
+        route["_fetched_at"] = time.time()
         self._put_cached(cache_key, route)
         return route
 
@@ -140,7 +147,17 @@ class TaichungEbusClient:
         """
         payloads: dict[int, dict[str, Any]] = {}
         for xno in dict.fromkeys(int(x) for x in xnos):
-            remaining_seconds()
+            # Stop cleanly once the shared request budget is spent, returning
+            # what we already have. Raising here would discard every earlier
+            # route's ETA for the sake of the one we had not reached yet.
+            try:
+                remaining_seconds()
+            except requests.Timeout:
+                LOGGER.info(
+                    "taichung ebus budget exhausted; returning %d route(s) fetched so far",
+                    len(payloads),
+                )
+                break
             try:
                 route = self.fetch_route_payload(xno)
             except Exception as exc:
@@ -153,7 +170,7 @@ class TaichungEbusClient:
     def route_name_to_xno(self) -> dict[str, int]:
         """Normalized display name -> eBus integer route id (cached ~1h)."""
         cached = self._get_cached("route_index")
-        if cached is not None:
+        if cached is not _MISS:
             return cached
 
         query = '{ routes(lang:"zh"){ edges{ node{ id name } } } }'
@@ -184,26 +201,16 @@ class TaichungEbusClient:
             "User-Agent": "busapiserver/1.0",
         }
         body = {"query": query}
-        try:
-            response = self._session.post(
-                self.base_url,
-                params=params,
-                json=body,
-                headers=headers,
-                timeout=request_timeout(self.request_timeout),
-            )
-        except requests.exceptions.SSLError:
-            LOGGER.warning("taichung ebus TLS verification failed; retrying without verification")
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", InsecureRequestWarning)
-                response = self._session.post(
-                    self.base_url,
-                    params=params,
-                    json=body,
-                    headers=headers,
-                    timeout=request_timeout(self.request_timeout),
-                    verify=False,
-                )
+        # TLS verification stays on. If a deployment lacks a trusted CA the
+        # fetch fails and the fallback simply does not serve — never accept ETA
+        # or position data from a server we could not authenticate.
+        response = self._session.post(
+            self.base_url,
+            params=params,
+            json=body,
+            headers=headers,
+            timeout=request_timeout(self.request_timeout),
+        )
 
         remaining_seconds()
         response.raise_for_status()
@@ -223,7 +230,7 @@ class TaichungEbusClient:
             entry = self._cache.get(key)
             if entry is not None and entry.expires_at > now:
                 return entry.value
-        return None
+        return _MISS
 
     def _put_cached(self, key: str, value: Any, *, ttl: float | None = None) -> None:
         with self._cache_lock:
@@ -268,6 +275,9 @@ def build_eta_items(
         return []
     now_ts = int(time.time()) if now_ts is None else now_ts
     now_local = datetime.fromtimestamp(now_ts, tz=_TAIPEI_TZ)
+    # Wall-clock time the payload was captured (set by the client on both a live
+    # fetch and a cache hit). Used to keep countdowns counting down.
+    fetched_at = _as_float(payload.get("_fetched_at"))
 
     stations = _station_edges(payload)
     sid_by_node = {str(e.get("node", {}).get("id")): _as_stopid(e.get("sid")) for e in stations}
@@ -298,12 +308,27 @@ def build_eta_items(
         emitted_live = False
         for est in live:
             countdown = _as_int(est.get("countdownTime"))
-            if countdown is None:
+            if countdown is not None:
+                if countdown < 0:
+                    continue
+                item = dict(base)
+                item["EstimateTime"] = countdown
+                # Live countdowns are relative to capture time. Stamping the
+                # payload time lets ``_adjusted_eta`` subtract elapsed seconds,
+                # so a cache hit or rapid rebuild keeps counting down rather
+                # than replaying the same value with a new reference time.
+                if fetched_at is not None:
+                    item["SrcUpdateTime"] = _epoch_to_iso(fetched_at)
+            else:
                 countdown = _minutes_until_eta_time(est.get("etaTime"), now_local)
-            if countdown is None or countdown < 0:
-                continue
-            item = dict(base)
-            item["EstimateTime"] = countdown
+                if countdown is None or countdown < 0:
+                    continue
+                if countdown > MAX_SCHEDULE_ESTIMATE_SECONDS:
+                    # A bare HH:MM that lands hours ahead (next-day) is not a
+                    # trustworthy estimate; skip just this entry, not the route.
+                    continue
+                item = dict(base)
+                item["EstimateTime"] = countdown
             plate = _as_str(est.get("busId")) or _as_str(node.get("comeBusId"))
             if plate:
                 item["PlateNumb"] = plate
@@ -423,13 +448,7 @@ def _map_goback_to_pathid(
             continue
         goback_orders[gb].append((order_no if order_no is not None else 10**9, sid))
 
-    # Default fallback: goBack 1->first path, 2->second, in pathid order.
-    default_map: dict[int, int] = {}
     sorted_pathids = sorted(path_orders)
-    if len(sorted_pathids) >= 1:
-        default_map[1] = sorted_pathids[0]
-    if len(sorted_pathids) >= 2:
-        default_map[2] = sorted_pathids[1]
 
     mapping: dict[int, int] = {}
     used: set[int] = set()
@@ -447,8 +466,18 @@ def _map_goback_to_pathid(
             continue
         mapping[gb] = pathid
         used.add(pathid)
-    for gb, pathid in default_map.items():
-        mapping.setdefault(gb, pathid)
+    # Fill any direction the LCS pass could not resolve — but never reuse a
+    # pathid another direction already claimed. Blindly mapping goBack 2 to
+    # ``sorted_pathids[1]`` put both directions on one path when goBack 1 had
+    # already matched that path, blanking the real opposite direction.
+    for gb in (1, 2):
+        if gb in mapping:
+            continue
+        for candidate in sorted_pathids:
+            if candidate not in used:
+                mapping[gb] = candidate
+                used.add(candidate)
+                break
     return mapping
 
 
@@ -471,20 +500,44 @@ def _lcs_ratio(seq_a: list[str], seq_b: list[str]) -> float:
 
 
 def _minutes_until_eta_time(value: Any, now_local: datetime) -> int | None:
-    """Seconds from now until an ``HH:MM`` local time, tolerating midnight."""
+    """Seconds from now until an ``HH:MM`` local time, tolerating midnight.
+
+    Never raises: a malformed time (e.g. ``"24:00"`` or ``"bogus"``) returns
+    None so only that row is skipped, instead of taking down every other ETA on
+    the route with a ValueError. ``24:00`` is accepted as the next midnight.
+    """
     text = _as_str(value)
     if not text or ":" not in text:
         return None
     try:
         hh_str, mm_str = text.split(":", 1)
-        hh, mm = int(hh_str), int(mm_str[:2])
+        hh = int(hh_str)
+        mm = int(mm_str[:2])
     except (ValueError, IndexError):
         return None
-    target = now_local.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if hh < 0 or hh > 24 or mm < 0 or mm > 59:
+        return None
+    extra_day = 0
+    if hh == 24:
+        if mm != 0:
+            return None
+        hh = 0
+        extra_day = 1
+    try:
+        target = now_local.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    except ValueError:
+        return None
+    if extra_day:
+        target = target + timedelta(days=extra_day)
     delta = int((target - now_local).total_seconds())
     if delta < -3600:  # clearly in the past -> tomorrow
         delta += 86400
     return delta
+
+
+def _epoch_to_iso(epoch: float) -> str:
+    """Render an epoch as an ISO-8601 UTC timestamp downstream can parse."""
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
 
 
 def _taipei_date() -> str:
