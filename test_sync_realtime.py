@@ -11,11 +11,16 @@ from unittest.mock import ANY, Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from requests import Timeout
 
 from app.api import routes
 from app.config import Settings
 from app.db import get_connection, init_db
+from app.realtime_health import EmptyRealtimeMonitor
+from app.request_budget import remaining_seconds
 from app.sync_realtime import (
+    REALTIME_MAX_AGE_SECONDS,
+    TAICHUNG_MAX_CONDITIONAL_BATCHES,
     RealtimeService,
     RouteBusesService,
     _extract_and_store_eta_travel_times,
@@ -895,27 +900,178 @@ class RealtimeBackfillTests(unittest.TestCase):
         )
         self.assertEqual(second_stop["eta"], 6)
 
-    def test_fallback_serves_requested_route_before_cap(self) -> None:
-        self._seed_route("TXG308")
+    def test_http_returns_requested_ebus_eta_before_other_route_times_out(self) -> None:
+        self._seed_named_taichung_route(308)
+        taichung = self._taichung_client()
+        taichung.name_to_xno["308"] = 308
+        taichung.payload_by_xno[307]["_fetched_at"] = 1_800_000_000
+        object.__setattr__(self.settings, "realtime_request_budget_seconds", 1.5)
+        service, _ = self._build_services(taichung_client=taichung)
+        service._track_route("Taichung", "TXG308")
+        other_started = threading.Event()
+        other_timed_out = threading.Event()
+        fetch = taichung.fetch_route_payloads
+
+        def fetch_with_slow_route(xnos):
+            if 308 not in xnos:
+                return fetch(xnos)
+            other_started.set()
+            threading.Event().wait(remaining_seconds())
+            other_timed_out.set()
+            raise Timeout("slow route exhausted the shared budget")
+
+        app = FastAPI()
+        app.state.realtime_service = service
+        app.include_router(routes.router)
+        with patch.object(taichung, "fetch_route_payloads", side_effect=fetch_with_slow_route), \
+             patch("app.sync_realtime.time.time", return_value=1_800_000_000), TestClient(app) as client:
+            try:
+                response = client.get("/api/v1/routes/TXG307/realtime?prefer_cached=true")
+                self.assertEqual(response.status_code, 200)
+                self.assertTrue(response.json()["partial"])
+                self.assertEqual(response.json()["paths"][0]["stops"][0]["eta"], 45)
+                self.assertTrue(other_started.wait(1))
+                self.assertFalse(other_timed_out.is_set())
+            finally:
+                # Let the detached refresh finish before closing the test DB.
+                with service._get_city_refresh_lock("Taichung"):
+                    pass
+            self.assertTrue(other_timed_out.is_set())
+            final = service.get_snapshot("TXG307")
+            self.assertNotIn("partial", final)
+            self.assertEqual(final["paths"][0]["stops"][0]["eta"], 45)
+
+    def test_304_leaves_newer_vehicle_cache_untouched(self) -> None:
+        taichung = self._taichung_client()
+        service, buses_service = self._build_services(taichung_client=taichung)
+        now = 1_800_000_000
+        fleet = [{"id": plate, "direction": 0, "lat": 24.1, "lon": 120.65, "time": now}
+                 for plate in ("TDX-A", "TDX-B")]
+        with patch("app.sync_realtime.time.time", return_value=now):
+            service.get_snapshot("TXG307")
+            buses_service.seed_cache("TXG307", fleet)
+            seeded = buses_service._cache["TXG307"]
+            service._cache["TXG307"].expires_at = 0
+            taichung.payload_by_xno[307]["buses"]["edges"] = [{
+                "goBack": 1, "node": {"id": "EBUS-C", "lat": 24.1, "lon": 120.65, "dataTime": now - 60},
+            }]
+            with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                              return_value=TDXJSONResponse(None, 304, None)):
+                service.get_snapshot("TXG307")
+            self.assertEqual(buses_service.get_buses("TXG307"), fleet)
+            self.assertIs(buses_service._cache["TXG307"], seeded)
+
+    def test_304_marks_failed_fallback_stale_but_clears_suspended_eta(self) -> None:
+        taichung = self._taichung_client()
+        service, _ = self._build_services(taichung_client=taichung)
+        first = service.get_snapshot("TXG307")
+        with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                          return_value=TDXJSONResponse(None, 304, None)):
+            service._cache["TXG307"].expires_at = 0
+            before = service._cache["TXG307"].fetched_at
+            with patch.object(taichung, "fetch_route_payloads", side_effect=Timeout("offline")):
+                failed = service.get_snapshot("TXG307")
+            self.assertTrue(failed["stale"])
+            self.assertEqual(failed["paths"], first["paths"])
+            self.assertEqual(service._cache["TXG307"].fetched_at, before)
+
+            for edge in taichung.payload_by_xno[307]["estimateTimes"]["edges"]:
+                edge["node"]["isSuspended"] = True
+            service._cache["TXG307"].expires_at = 0
+            suspended = service.get_batch_snapshots(["TXG307"])["TXG307"]
+            self.assertFalse(suspended["stale"])
+            self.assertEqual(suspended["paths"][0]["stops"], [])
+
+    def _seed_named_taichung_route(self, xno: int) -> None:
+        routeid = f"TXG{xno}"
+        self._seed_route(routeid)
         with get_connection(self.db_path) as connection, connection:
-            connection.execute("UPDATE routes SET name = '308' WHERE routeid = ?", ("TXG308",))
+            connection.execute("UPDATE routes SET name = ? WHERE routeid = ?", (str(xno), routeid))
+
+    def test_fallback_serves_requested_route_before_cap(self) -> None:
+        self._seed_named_taichung_route(308)
         object.__setattr__(self.settings, "taichung_ebus_max_routes_per_refresh", 1)
         taichung = self._taichung_client()
-        taichung.name_to_xno = {"307": 307, "308": 308}
-        taichung.payload_by_xno = {307: self._taichung_payload(), 308: self._taichung_payload()}
+        taichung.name_to_xno["308"] = 308
+        taichung.payload_by_xno[308] = self._taichung_payload()
         service, _ = self._build_services(taichung_client=taichung)
 
-        static_routes = {
-            rid: service._load_static_route(rid) for rid in ("TXG307", "TXG308")
-        }
-        items_by_route: dict[str, list[dict]] = {"TXG307": [], "TXG308": []}
-        buses_by_route: dict[str, list[dict]] = {"TXG307": [], "TXG308": []}
-        covered = service._apply_taichung_eta_fallback(
-            "Taichung", static_routes, items_by_route, buses_by_route,
-            priority_routeids=["TXG308"],
-        )
-        self.assertEqual(covered, {"TXG308"})
-        self.assertEqual(taichung.requested_xnos, [[308]])
+        service._track_route("Taichung", "TXG307")
+        first = service.get_snapshot("TXG308")
+        self.assertEqual(first["paths"][0]["stops"][0]["eta"], 45)
+        taichung.payload_by_xno[308] = self._taichung_payload_with_countdown(6)
+        service._cache["TXG308"].expires_at = 0
+        with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                          return_value=TDXJSONResponse(None, 304, None)):
+            second = service.get_snapshot("TXG308")
+        self.assertEqual(second["paths"][0]["stops"][0]["eta"], 6)
+        self.assertEqual(taichung.requested_xnos, [[308], [308]])
+
+    def test_repeated_304s_advance_the_known_empty_feed_alert(self) -> None:
+        taichung = self._taichung_client()
+        for xno in (308, 309):
+            self._seed_named_taichung_route(xno)
+            taichung.name_to_xno[str(xno)] = xno
+            taichung.payload_by_xno[xno] = self._taichung_payload()
+        object.__setattr__(self.settings, "realtime_empty_alert_after_seconds", 30)
+        object.__setattr__(self.settings, "realtime_alert_discord_webhook_url", "https://example.invalid/alerts")
+        events = []
+        now = 1_800_000_000
+        monitor = EmptyRealtimeMonitor(self.settings, notify=events.append, clock=lambda: now)
+        service, _ = self._build_services(taichung_client=taichung)
+        service.empty_feed_monitor = monitor
+        routeids = ["TXG307", "TXG308", "TXG309"]
+        with patch.object(self.client, "fetch_estimated_time_of_arrival_batch", side_effect=[
+            TDXJSONResponse([], 200, "Tue, 15 Jan 2030 08:00:00 GMT"),
+            *[TDXJSONResponse(None, 304, None)] * 5,
+        ]) as fetch:
+            for elapsed in range(0, 60, 10):
+                now = 1_800_000_000 + elapsed
+                with patch("app.sync_realtime.time.time", return_value=now):
+                    service.get_batch_snapshots(routeids)
+                self.assertEqual(len(events), int(elapsed >= 30))
+        self.assertEqual(fetch.call_count, 6)
+        self.assertIsNotNone(fetch.call_args.kwargs["if_modified_since"])
+        self.assertTrue(events[0].served_by_fallback)
+        self.assertEqual(events[0].fallback_route_count, 3)
+
+    def test_cached_ebus_observation_teaches_travel_time_only_once(self) -> None:
+        taichung = self._taichung_client()
+        service, _ = self._build_services(taichung_client=taichung)
+        now = 1_800_000_000
+        payload = taichung.payload_by_xno[307]
+        payload["_fetched_at"] = now
+        for elapsed, status, expected in ((0, 200, 5), (16, 200, 5), (22, 304, 5), (30, 304, 6)):
+            if elapsed == 30:
+                payload["_fetched_at"] = now + elapsed
+            with patch("app.sync_realtime.time.time", return_value=now + elapsed), \
+                 patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                              return_value=TDXJSONResponse([] if status == 200 else None, status, None)):
+                snapshot = service.get_batch_snapshots(["TXG307"])["TXG307"]
+            self.assertEqual(snapshot["paths"][0]["stops"][0]["eta"], 45 - (elapsed if elapsed != 30 else 0))
+            with get_connection(self.db_path) as connection:
+                row = connection.execute(
+                    "SELECT sample_count, avg_seconds FROM stop_travel_times WHERE routeid='TXG307' "
+                    "AND direction=0 AND from_seq=1 AND to_seq=2 AND source='eta'",
+                ).fetchone()
+            self.assertEqual(row["sample_count"], expected)
+            self.assertEqual(row["avg_seconds"], (60 * 4 + 75 * (expected - 4)) / expected)
+
+    def test_missing_batch_state_is_taichung_only_bounded_and_expires(self) -> None:
+        service, _ = self._build_services(taichung_client=self._taichung_client())
+        taichung_routes = {"TXG307": {}}
+        now = 1_800_000_000
+        with patch("app.sync_realtime.time.time", return_value=now):
+            service._remember_tdx_missing("NewTaipei", "nwt", {"NWT307": {}}, {})
+            self.assertFalse(service._tdx_missing_routes)
+            for index in range(TAICHUNG_MAX_CONDITIONAL_BATCHES + 1):
+                service._remember_tdx_missing("Taichung", str(index), taichung_routes, {})
+            self.assertEqual(len(service._tdx_missing_routes), TAICHUNG_MAX_CONDITIONAL_BATCHES)
+            self.assertIsNone(service._known_tdx_missing("Taichung", "0"))
+            self.assertEqual(service._known_tdx_missing("Taichung", "1"), {"TXG307"})
+        with patch("app.sync_realtime.time.time", return_value=now + REALTIME_MAX_AGE_SECONDS):
+            self.assertIsNone(service._known_tdx_missing("Taichung", "1"))
+            self.assertFalse(service._tdx_missing_routes)
 
     def test_single_route_ebus_positions_seed_map_when_tdx_gps_fails(self) -> None:
         routeid = "TXG307"

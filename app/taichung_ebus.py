@@ -274,10 +274,11 @@ def build_eta_items(
     if not payload:
         return []
     now_ts = int(time.time()) if now_ts is None else now_ts
-    now_local = datetime.fromtimestamp(now_ts, tz=_TAIPEI_TZ)
-    # Wall-clock time the payload was captured (set by the client on both a live
-    # fetch and a cache hit). Used to keep countdowns counting down.
     fetched_at = _as_float(payload.get("_fetched_at"))
+    reference_ts = int(fetched_at) if fetched_at is not None else now_ts
+    reference_local = datetime.fromtimestamp(reference_ts, tz=_TAIPEI_TZ)
+    elapsed = max(0, now_ts - reference_ts)
+    source_time = _epoch_to_iso(reference_ts) if fetched_at is not None else None
 
     stations = _station_edges(payload)
     sid_by_node = {str(e.get("node", {}).get("id")): _as_stopid(e.get("sid")) for e in stations}
@@ -303,32 +304,20 @@ def build_eta_items(
             "StopID": stopid,
             "_source": TAICHUNG_EBUS_SOURCE,
         }
+        if source_time is not None:
+            base["SrcUpdateTime"] = source_time
 
         live = [e for e in (node.get("etas") or []) if isinstance(e, dict)]
         emitted_live = False
         for est in live:
             countdown = _as_int(est.get("countdownTime"))
-            if countdown is not None:
-                if countdown < 0:
+            if countdown is None:
+                countdown = _minutes_until_eta_time(est.get("etaTime"), reference_local)
+                if countdown is None or not elapsed <= countdown <= MAX_SCHEDULE_ESTIMATE_SECONDS:
                     continue
-                item = dict(base)
-                item["EstimateTime"] = countdown
-                # Live countdowns are relative to capture time. Stamping the
-                # payload time lets ``_adjusted_eta`` subtract elapsed seconds,
-                # so a cache hit or rapid rebuild keeps counting down rather
-                # than replaying the same value with a new reference time.
-                if fetched_at is not None:
-                    item["SrcUpdateTime"] = _epoch_to_iso(fetched_at)
-            else:
-                countdown = _minutes_until_eta_time(est.get("etaTime"), now_local)
-                if countdown is None or countdown < 0:
-                    continue
-                if countdown > MAX_SCHEDULE_ESTIMATE_SECONDS:
-                    # A bare HH:MM that lands hours ahead (next-day) is not a
-                    # trustworthy estimate; skip just this entry, not the route.
-                    continue
-                item = dict(base)
-                item["EstimateTime"] = countdown
+            if countdown < 0:
+                continue
+            item = dict(base, EstimateTime=countdown)
             plate = _as_str(est.get("busId")) or _as_str(node.get("comeBusId"))
             if plate:
                 item["PlateNumb"] = plate
@@ -341,8 +330,8 @@ def build_eta_items(
             continue
 
         # No live countdown: use the scheduled comeTime as an estimate.
-        come = _minutes_until_eta_time(node.get("comeTime"), now_local)
-        if come is None or come < 0 or come > MAX_SCHEDULE_ESTIMATE_SECONDS:
+        come = _minutes_until_eta_time(node.get("comeTime"), reference_local)
+        if come is None or not elapsed <= come <= MAX_SCHEDULE_ESTIMATE_SECONDS:
             continue
         item = dict(base)
         item["EstimateTime"] = come

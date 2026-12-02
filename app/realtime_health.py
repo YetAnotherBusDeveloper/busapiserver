@@ -83,7 +83,7 @@ class EmptyRealtimeMonitor:
         *,
         fallback_covered_routeids: Iterable[str] = (),
     ) -> None:
-        """Feed in one ETA refresh that returned a body (not a 304).
+        """Record a fresh TDX body or a 304 for a known empty TDX batch.
 
         ``item_count`` is the number of rows that mapped onto ``routeids``
         (TDX rows only). ``fallback_covered_routeids`` are the routes a fallback
