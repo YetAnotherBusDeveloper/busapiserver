@@ -397,9 +397,19 @@ def _load_nearby_stops(
     return results[:limit]
 
 
-@router.get("/", include_in_schema=False)
+@router.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def root() -> FileResponse:
-    return FileResponse(WEB_ROOT / "index.html", media_type="text/html")
+    return FileResponse(WEB_ROOT / "landing.html", media_type="text/html")
+
+
+@router.api_route("/landing.css", methods=["GET", "HEAD"], include_in_schema=False)
+def landing_css() -> FileResponse:
+    return FileResponse(WEB_ROOT / "landing.css", media_type="text/css")
+
+
+@router.get("/about", include_in_schema=False)
+def about() -> FileResponse:
+    return FileResponse(WEB_ROOT / "about.html", media_type="text/html")
 
 
 @router.get("/brand/icon.png", include_in_schema=False)

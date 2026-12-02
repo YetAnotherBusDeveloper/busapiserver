@@ -11,6 +11,7 @@ import time
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from starlette_compress import CompressMiddleware
 
 from app.api.admin import router as admin_router
@@ -21,7 +22,7 @@ from app.api.auth import router as auth_router
 from app.api.feedback import router as feedback_router
 from app.api.legal import router as legal_router
 from app.api.push import router as push_router
-from app.api.routes import router
+from app.api.routes import WEB_ROOT, router
 from app.api.metro import router as metro_router
 from app.api.rail import router as rail_router
 from app.api.bike import router as bike_router
@@ -380,6 +381,11 @@ app.include_router(metro_router)
 app.include_router(rail_router)
 app.include_router(bike_router)
 app.include_router(journeys_router)
+app.mount(
+    "/landing-assets",
+    StaticFiles(directory=WEB_ROOT / "landing-assets"),
+    name="landing-assets",
+)
 
 # Keep this last: the MCP ASGI app handles its protocol and OAuth routes after
 # FastAPI has matched the existing REST API and web pages.

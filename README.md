@@ -238,6 +238,18 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 啟動後可於 `/info/docs`（Swagger UI）或 `/info/redoc`（ReDoc）瀏覽完整、即時的 API 規格。
 
+## YaBus 宣傳首頁
+
+FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣傳首頁。
+頁面、樣式與圖片位於 `app/web/landing.html`、`app/web/landing.css`、`app/web/landing-assets/`。
+原有的帳戶與 OAuth 說明可從首頁連到 `/about#account`，登入入口仍為 `/auth`。
+
+本機可用同一個 Uvicorn 服務預覽 `http://127.0.0.1:8000/`。
+上線時先更新現有 BusAPI Server，確認首頁、`/landing.css`、分享圖片
+`/landing-assets/share.png`、隱私權政策與服務條款可以存取，再發布
+[busapp.avianjay.sbs](https://busapp.avianjay.sbs/) 的 Flutter Web 更新。
+這次搬遷沿用現有 Cloudflare Tunnel 設定。
+
 ## 環境變數
 
 ### TDX 資料來源
