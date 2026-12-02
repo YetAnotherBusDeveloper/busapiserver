@@ -16,6 +16,7 @@ from app.taichung_ebus import (
     build_bus_items,
     build_eta_items,
     normalize_route_name,
+    suspended_stops,
 )
 
 
@@ -62,6 +63,16 @@ class NormalizeRouteNameTests(unittest.TestCase):
 
 
 class BuildEtaItemsTests(unittest.TestCase):
+    def test_partial_suspension_preserves_an_unconfirmed_direction(self) -> None:
+        payload = _payload(
+            [_station("A", "a1", 1), _station("B", "b1", 1), _station("B", "b2", 2)],
+            [_estimate("a1", 1, 1, isSuspended=True), _estimate("b1", 1, 2, isSuspended=True)],
+        )
+        self.assertEqual(suspended_stops(payload), ({"A"}, False))
+        payload["estimateTimes"]["edges"].append(_estimate("b2", 2, 1, isSuspended=True))
+        self.assertEqual(suspended_stops(payload), ({"A", "B"}, True))
+        self.assertEqual(suspended_stops({}), (set(), False))
+
     def test_maps_stop_ids_and_directions_with_live_countdowns(self) -> None:
         static = _static_route({0: ["A", "B", "C"], 1: ["C", "B", "A"]})
         payload = _payload(

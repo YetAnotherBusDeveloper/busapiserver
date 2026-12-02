@@ -39,6 +39,7 @@ from app.taichung_ebus import (
     build_bus_items as _build_taichung_bus_items,
     build_eta_items as _build_taichung_eta_items,
     normalize_route_name as _normalize_route_name,
+    suspended_stops as _taichung_suspended_stops,
 )
 
 
@@ -1500,6 +1501,25 @@ class RealtimeService:
             if fallback_items:
                 items_by_route[routeid].extend(fallback_items)
 
+    def _adapt_taichung_eta(
+        self, routeid: str, static_route: dict[str, Any], payload: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], bool]:
+        items = _build_taichung_eta_items(routeid, static_route, payload)
+        if items:
+            return items, False
+        stopped, suspended = _taichung_suspended_stops(payload)
+        if stopped:
+            # GPS may still report the vehicle. Remove the affected anchors so
+            # neither this refresh nor a later outage extrapolates a stopped trip.
+            with self._last_native_plate_states_lock:
+                states = self._last_native_plate_states.get(routeid, {})
+                for key in list(states):
+                    if suspended or states[key].stopid in stopped:
+                        del states[key]
+                if not states:
+                    self._last_native_plate_states.pop(routeid, None)
+        return items, suspended
+
     def _apply_taichung_eta_fallback(
         self,
         city: str,
@@ -1569,7 +1589,7 @@ class RealtimeService:
                     continue
                 static_route = static_routes[routeid]
                 try:
-                    eta_items = _build_taichung_eta_items(routeid, static_route, payload)
+                    eta_items, suspended = self._adapt_taichung_eta(routeid, static_route, payload)
                 except Exception:
                     LOGGER.warning("taichung ebus eta adapt failed routeid=%s", routeid)
                     continue
@@ -1577,8 +1597,8 @@ class RealtimeService:
                 if eta_items:
                     items_by_route.setdefault(routeid, []).extend(eta_items)
                     result.covered.add(routeid)
-                    if on_route_ready is not None:
-                        on_route_ready(routeid)
+                if on_route_ready is not None and (eta_items or suspended):
+                    on_route_ready(routeid)
                 if not buses_by_route.get(routeid):
                     try:
                         bus_items = _build_taichung_bus_items(routeid, static_route, payload)
@@ -1825,13 +1845,14 @@ class RealtimeService:
         can_revalidate = remembered is not None or not self._taichung_fallback_active(city)
 
         def publish_eta(routeid: str, items: list[dict[str, Any]]) -> None:
-            if on_eta_ready is None or routeid != requested_routeid or not items:
+            if on_eta_ready is None or routeid != requested_routeid:
                 return
             try:
                 preview = self._build_snapshot(
                     routeid, requested_static_route, items, realtime_buses=[], update_plate_states=False,
                 )
-                if self._has_usable_recent_eta(preview):
+                # Only an explicit suspension can publish an empty preview.
+                if not items or self._has_usable_recent_eta(preview):
                     on_eta_ready(preview)
                     LOGGER.info(
                         "realtime early ETA ready city=%s routeid=%s elapsed_ms=%.1f",
@@ -1898,7 +1919,8 @@ class RealtimeService:
         self._remember_tdx_missing(city, resource_key, static_routes, items_by_route)
         self._observe_eta(city, items_by_route, truncated=bool(getattr(response, "truncated", False)))
 
-        publish_eta(requested_routeid, items_by_route.get(requested_routeid, []))
+        if items_by_route.get(requested_routeid):
+            publish_eta(requested_routeid, items_by_route[requested_routeid])
 
         buses_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
         taichung = None
@@ -2027,7 +2049,7 @@ class RealtimeService:
                     )
                     payload = self.taichung_ebus_client.fetch_route_payload(xno) if xno is not None else None
                     if payload:
-                        items = _build_taichung_eta_items(routeid, static_route, payload)
+                        items, _ = self._adapt_taichung_eta(routeid, static_route, payload)
                         ebus_captured_at = _to_float_or_none(payload.get("_fetched_at"))
                         if not buses:
                             buses = _build_buses_payload(

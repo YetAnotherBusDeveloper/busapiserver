@@ -344,6 +344,30 @@ def build_eta_items(
     return items
 
 
+def suspended_stops(payload: dict[str, Any]) -> tuple[set[str], bool]:
+    """Resolve explicit suspensions by station and direction, including partial feeds."""
+    suspended = set()
+    for edge in _estimate_edges(payload):
+        node = edge.get("node") or {}
+        if node.get("isSuspended") is True and node.get("id") is not None:
+            suspended.add((_as_int(node.get("goBack")), str(node["id"])))
+    if not suspended:
+        return set(), False
+
+    stopped, unconfirmed = set(), set()
+    for station in _station_edges(payload):
+        sid = _as_stopid(station.get("sid"))
+        node = station.get("node") or {}
+        key = (_as_int(station.get("goBack")), str(node.get("id")))
+        if sid and key[0] is not None and key in suspended:
+            stopped.add(sid)
+        else:
+            unconfirmed.add(sid)
+    # A shared stop ID can serve both directions. Keep its trip history if
+    # either direction is still active or missing from the estimate response.
+    return stopped - unconfirmed, bool(stopped) and not unconfirmed
+
+
 def build_bus_items(
     routeid: str,
     static_route: dict[str, Any],

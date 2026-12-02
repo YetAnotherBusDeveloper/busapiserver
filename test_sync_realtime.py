@@ -988,6 +988,64 @@ class RealtimeBackfillTests(unittest.TestCase):
         with get_connection(self.db_path) as connection, connection:
             connection.execute("UPDATE routes SET name = ? WHERE routeid = ?", (str(xno), routeid))
 
+    def test_confirmed_suspension_clears_gps_backfill_history(self) -> None:
+        routeid = "TXG307"
+        now = 1_800_000_000
+        for mode in ("city", "batch", "single"):
+            with self.subTest(mode=mode), patch("app.sync_realtime.time.time", return_value=now):
+                ebus = self._taichung_client()
+                service, fleet = self._build_services(taichung_client=ebus)
+                self.client.buses_payload_by_route[routeid] = [{
+                    "SubRouteUID": routeid, "Direction": 0, "PlateNumb": "TB-0001",
+                    "BusPosition": {"PositionLat": 24.1, "PositionLon": 120.65},
+                    "GPSTime": self._gps_time(now),
+                }]
+
+                def refresh():
+                    if mode == "batch":
+                        return service.get_batch_snapshots([routeid])[routeid]
+                    if mode == "single":
+                        with patch("app.sync_realtime.guess_city_from_routeid", return_value=None):
+                            return service.get_snapshot(routeid, force_refresh=True)
+                    return service.get_snapshot(routeid, force_refresh=True)
+
+                self.assertEqual(refresh()["paths"][0]["stops"][0]["eta"], 45)
+                for edge in ebus.payload_by_xno[307]["estimateTimes"]["edges"]:
+                    edge["node"]["isSuspended"] = True
+                service._cache[routeid].expires_at = 0
+                self.assertEqual(refresh()["paths"][0]["stops"], [])
+                self.assertEqual([bus["id"] for bus in fleet.get_buses(routeid)], ["TB-0001"])
+                # A subsequent fallback outage must not resurrect this trip.
+                ebus.payload_by_xno.clear()
+                service._cache[routeid].expires_at = 0
+                self.assertEqual(refresh()["paths"][0]["stops"], [])
+
+    def test_confirmed_suspension_is_published_before_optional_gps(self) -> None:
+        ebus = self._taichung_client()
+        payload = ebus.payload_by_xno[307]
+        payload["estimateTimes"]["edges"] = [
+            {"node": {"id": edge["node"]["id"], "goBack": 1, "isSuspended": True}}
+            for edge in payload["stations"]["edges"]
+        ]
+        service, _ = self._build_services(taichung_client=ebus)
+        events = []
+        fetch_gps = self.client.fetch_realtime_by_frequency_batch
+
+        def gps(*args):
+            events.append("gps")
+            return fetch_gps(*args)
+
+        def publish(snapshot):
+            self.assertEqual(snapshot["paths"][0]["stops"], [])
+            events.append("eta")
+
+        with patch.object(self.client, "fetch_realtime_by_frequency_batch", side_effect=gps):
+            service._refresh_city_cache(
+                "Taichung", "TXG307", service._load_static_route("TXG307"),
+                force_refresh=True, on_eta_ready=publish,
+            )
+        self.assertEqual(events, ["eta", "gps"])
+
     def test_fallback_serves_requested_route_before_cap(self) -> None:
         self._seed_named_taichung_route(308)
         object.__setattr__(self.settings, "taichung_ebus_max_routes_per_refresh", 1)
