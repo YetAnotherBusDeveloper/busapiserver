@@ -39,7 +39,7 @@ from app.taichung_ebus import (
     build_bus_items as _build_taichung_bus_items,
     build_eta_items as _build_taichung_eta_items,
     normalize_route_name as _normalize_route_name,
-    suspended_stops as _taichung_suspended_stops,
+    suspended_path_stops as _taichung_suspended_stops,
 )
 
 
@@ -1505,20 +1505,19 @@ class RealtimeService:
         self, routeid: str, static_route: dict[str, Any], payload: dict[str, Any],
     ) -> tuple[list[dict[str, Any]], bool]:
         items = _build_taichung_eta_items(routeid, static_route, payload)
-        if items:
-            return items, False
-        stopped, suspended = _taichung_suspended_stops(payload)
-        if stopped:
+        stopped, suspended = _taichung_suspended_stops(static_route, payload)
+        if stopped or suspended:
             # GPS may still report the vehicle. Remove the affected anchors so
             # neither this refresh nor a later outage extrapolates a stopped trip.
             with self._last_native_plate_states_lock:
                 states = self._last_native_plate_states.get(routeid, {})
                 for key in list(states):
-                    if suspended or states[key].stopid in stopped:
+                    state = states[key]
+                    if suspended or (state.pathid, state.stopid) in stopped:
                         del states[key]
                 if not states:
                     self._last_native_plate_states.pop(routeid, None)
-        return items, suspended
+        return items, suspended and not items
 
     def _apply_taichung_eta_fallback(
         self,
