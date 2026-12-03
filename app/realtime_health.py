@@ -46,6 +46,11 @@ class RealtimeFeedEvent:
 class _EmptyStreak:
     since: float
     routeids: set[str] = field(default_factory=set)
+    # Latest observed fallback coverage for each tracked route in this streak.
+    covered_routeids: set[str] = field(default_factory=set)
+    # Beyond the tracking cap we cannot prove that a previously blank route
+    # recovered; never downgrade such a streak to a fully covered notice.
+    untracked_uncovered: bool = False
     # A red "blank for users" alert was posted.
     red_alerted: bool = False
     # An informational "upstream empty, fallback serving" notice was posted.
@@ -88,7 +93,7 @@ class EmptyRealtimeMonitor:
         ``item_count`` is the number of rows that mapped onto ``routeids``
         (TDX rows only). ``fallback_covered_routeids`` are the routes a fallback
         source (e.g. Taichung eBus) filled this same refresh. A fully-covered
-        blank refresh is downgraded to one informational "serving fallback"
+        empty streak is downgraded to one informational "serving fallback"
         notice; a partially-covered one still raises the real blank alert,
         because riders on the uncovered routes still see nothing.
         """
@@ -115,15 +120,20 @@ class EmptyRealtimeMonitor:
                     if len(streak.routeids) >= _MAX_TRACKED_ROUTES:
                         break
                     streak.routeids.add(routeid)
+                # Only the current batch changes its routes' latest coverage.
+                streak.covered_routeids.difference_update(this_routes)
+                streak.covered_routeids.update(covered & this_routes & streak.routeids)
+                if this_routes - streak.routeids - covered:
+                    streak.untracked_uncovered = True
                 threshold_met = (
                     now - streak.since >= self.settings.realtime_empty_alert_after_seconds
                     and len(streak.routeids) >= MIN_EMPTY_ROUTES
                 )
                 if threshold_met:
-                    uncovered = this_routes - covered
-                    if covered and not uncovered:
-                        # Fallback covers every route refreshed this tick: users
-                        # are not blank, so post one informational notice.
+                    uncovered = streak.routeids - streak.covered_routeids
+                    if not uncovered and not streak.untracked_uncovered:
+                        # Every tracked route's latest observation was covered;
+                        # no known uncovered route was lost to the tracking cap.
                         if not streak.info_alerted and not streak.red_alerted:
                             streak.info_alerted = True
                             event = RealtimeFeedEvent(
@@ -131,7 +141,7 @@ class EmptyRealtimeMonitor:
                                 empty_since=int(streak.since),
                                 route_count=len(streak.routeids),
                                 served_by_fallback=True,
-                                fallback_route_count=len(covered),
+                                fallback_route_count=len(streak.covered_routeids),
                             )
                     elif not streak.red_alerted:
                         # Some (or all) routes are still blank for users: real
@@ -142,7 +152,7 @@ class EmptyRealtimeMonitor:
                             city=city,
                             empty_since=int(streak.since),
                             route_count=len(streak.routeids),
-                            fallback_route_count=len(covered),
+                            fallback_route_count=len(streak.covered_routeids),
                         )
 
         if event is None:
