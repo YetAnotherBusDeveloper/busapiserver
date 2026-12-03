@@ -21,6 +21,7 @@ from app.request_budget import remaining_seconds
 from app.sync_realtime import (
     REALTIME_MAX_AGE_SECONDS,
     TAICHUNG_MAX_CONDITIONAL_BATCHES,
+    LastNativePlateState,
     RealtimeService,
     RouteBusesService,
     _extract_and_store_eta_travel_times,
@@ -1019,6 +1020,35 @@ class RealtimeBackfillTests(unittest.TestCase):
                 ebus.payload_by_xno.clear()
                 service._cache[routeid].expires_at = 0
                 self.assertEqual(refresh()["paths"][0]["stops"], [])
+
+    def test_partial_suspension_clears_only_affected_direction_anchors(self) -> None:
+        routeid = "TXG307"
+        service, _ = self._build_services(taichung_client=self._taichung_client())
+        static_route = {"paths": {
+            0: {"stop_index": {"A": {"stopid": "A", "seq": 1}, "B": {"stopid": "B", "seq": 2}}},
+            1: {"stop_index": {"B": {"stopid": "B", "seq": 1}, "A": {"stopid": "A", "seq": 2}}},
+        }}
+        payload = {
+            "stations": {"edges": [
+                {"sid": sid, "goBack": gb, "node": {"id": node}}
+                for sid, gb, node in [("A", 1, "a1"), ("B", 1, "b1"), ("B", 2, "b2"), ("A", 2, "a2")]
+            ]},
+            "estimateTimes": {"edges": [
+                {"node": {"id": "a1", "goBack": 1, "orderNo": 1, "isSuspended": True}},
+                {"node": {"id": "b1", "goBack": 1, "orderNo": 2, "isSuspended": True}},
+                {"node": {"id": "b2", "goBack": 2, "orderNo": 1, "etas": [{"countdownTime": 30}]}},
+                {"node": {"id": "a2", "goBack": 2, "orderNo": 2, "etas": [{"countdownTime": 60}]}},
+            ]},
+        }
+        now = int(time.time())
+        service._last_native_plate_states[routeid] = {
+            (0, "STOPPED"): LastNativePlateState("STOPPED", 0, "A", 1, now, False),
+            (1, "ACTIVE"): LastNativePlateState("ACTIVE", 1, "A", 2, now, False),
+        }
+        items, suspended = service._adapt_taichung_eta(routeid, static_route, payload)
+        self.assertFalse(suspended)
+        self.assertEqual({item["Direction"] for item in items}, {1})
+        self.assertEqual(set(service._last_native_plate_states[routeid]), {(1, "ACTIVE")})
 
     def test_confirmed_suspension_is_published_before_optional_gps(self) -> None:
         ebus = self._taichung_client()
