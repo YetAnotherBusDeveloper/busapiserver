@@ -213,6 +213,28 @@ class EmptyRealtimeMonitorTests(unittest.TestCase):
         self.assertIsNone(self.events[0].recovered_at)
         self.assertEqual(self.events[0].route_count, 3)
 
+    def test_earlier_uncovered_batch_is_not_hidden_by_covered_batch(self) -> None:
+        monitor = self._monitor()
+        monitor.record("Taichung", ["TXG1", "TXG2"], 0, fallback_covered_routeids={"TXG2"})
+        self._at(900)
+        monitor.record("Taichung", ["TXG3"], 0, fallback_covered_routeids={"TXG3"})
+        self.assertEqual(len(self.events), 1)
+        self.assertFalse(self.events[0].served_by_fallback)
+        self.assertEqual(self.events[0].route_count, 3)
+        self.assertEqual(self.events[0].fallback_route_count, 2)
+
+    def test_coverage_accumulates_and_can_recover_before_threshold(self) -> None:
+        monitor = self._monitor()
+        monitor.record("Taichung", ["TXG1", "TXG2"], 0, fallback_covered_routeids={"TXG2"})
+        self._at(400)
+        monitor.record("Taichung", ["TXG1"], 0, fallback_covered_routeids={"TXG1"})
+        self._at(900)
+        monitor.record("Taichung", ["TXG3"], 0, fallback_covered_routeids={"TXG3"})
+        self.assertEqual(len(self.events), 1)
+        self.assertTrue(self.events[0].served_by_fallback)
+        self.assertEqual(self.events[0].route_count, 3)
+        self.assertEqual(self.events[0].fallback_route_count, 3)
+
     def test_recovery_reported_after_info_notice(self) -> None:
         monitor = self._monitor()
         monitor.record("Taichung", ["TXG1", "TXG2", "TXG3"], 0, fallback_covered_routeids={"TXG1", "TXG2", "TXG3"})
