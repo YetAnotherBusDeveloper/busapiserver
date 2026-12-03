@@ -368,6 +368,26 @@ def suspended_stops(payload: dict[str, Any]) -> tuple[set[str], bool]:
     return stopped - unconfirmed, bool(stopped) and not unconfirmed
 
 
+def suspended_path_stops(
+    static_route: dict[str, Any], payload: dict[str, Any],
+) -> tuple[set[tuple[int, str]], bool]:
+    """Map explicit suspensions to local (pathid, stopid) anchor keys."""
+    stations = _station_edges(payload)
+    sid_by_node = {str(e.get("node", {}).get("id")): _as_stopid(e.get("sid")) for e in stations}
+    mapping = _map_goback_to_pathid(static_route, payload, sid_by_node)
+    stopped: set[tuple[int, str]] = set()
+    for edge in _estimate_edges(payload):
+        node = edge.get("node") or {}
+        if node.get("isSuspended") is not True:
+            continue
+        pathid = mapping.get(_as_int(node.get("goBack")))
+        stopid = sid_by_node.get(str(node.get("id")))
+        if pathid is not None and stopid:
+            stopped.add((pathid, stopid))
+    _, suspended = suspended_stops(payload)
+    return stopped, suspended
+
+
 def build_bus_items(
     routeid: str,
     static_route: dict[str, Any],
