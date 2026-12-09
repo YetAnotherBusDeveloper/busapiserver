@@ -303,7 +303,7 @@ class ClusterMiddleware:
                 }
             )
             try:
-                async for chunk in response.aiter_raw():
+                async for chunk in _iter_raw_body(response):
                     if chunk:
                         await send({"type": "http.response.body", "body": chunk, "more_body": True})
             except httpx.HTTPError as exc:
@@ -319,6 +319,16 @@ class ClusterMiddleware:
             await send({"type": "http.response.body", "body": b"", "more_body": False})
         finally:
             await response.aclose()
+
+
+async def _iter_raw_body(response: httpx.Response):
+    # In-process transports (tests) hand over an already-read body; network
+    # transports stream it. Either way the bytes are passed on undecoded.
+    if response.is_stream_consumed:
+        yield response.content
+        return
+    async for chunk in response.aiter_raw():
+        yield chunk
 
 
 async def _send_too_large(send) -> None:
