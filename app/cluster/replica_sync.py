@@ -50,7 +50,7 @@ from app.cluster.snapshots import (
     atomic_write_json,
     read_json,
 )
-from app.db import init_db, set_db_path_overrides
+from app.db import init_db, update_db_path_overrides
 from app.logging_utils import get_logger
 
 LOGGER = get_logger("cluster.replica_sync")
@@ -117,6 +117,7 @@ class GenerationStore:
         self.active: str | None = None
         self.previous: str | None = None
         self.activated_at: float | None = None
+        self._applied_keys: list[str] = []
 
     def directory(self, generation: str) -> Path:
         return self.root / generation
@@ -154,12 +155,12 @@ class GenerationStore:
 
     def apply_overrides(self, generation: str) -> None:
         directory = self.directory(generation)
-        set_db_path_overrides(
-            files=self.local_paths(generation),
-            # Unknown per-city files resolve inside the generation (and 404
-            # there) instead of falling back to stale local copies.
-            directories={str(Path(self._settings.download_db_path).parent): directory / "downloads"},
-        )
+        files = self.local_paths(generation)
+        # Unknown per-city files resolve inside the generation (and 404 there)
+        # instead of falling back to stale local copies.
+        directories = {str(Path(self._settings.download_db_path).parent): directory / "downloads"}
+        update_db_path_overrides(files, directories, remove=self._applied_keys)
+        self._applied_keys = [*files, *directories]
 
     def load(self) -> str | None:
         """Activate the recorded generation at startup (last-known-good)."""

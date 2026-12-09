@@ -539,6 +539,31 @@ def set_db_path_overrides(
         _db_dir_overrides = new_dirs
 
 
+def update_db_path_overrides(
+    files: dict[str | Path, str | Path] | None = None,
+    directories: dict[str | Path, str | Path] | None = None,
+    *,
+    remove: Iterable[str | Path] = (),
+) -> None:
+    """Atomically drop the ``remove`` keys, then add/replace the given entries.
+
+    Lets one owner (a replica's generation store) swap its own mappings without
+    disturbing others registered in the same process.
+    """
+    global _db_path_overrides, _db_dir_overrides
+    with _db_path_overrides_lock:
+        new_files = dict(_db_path_overrides)
+        new_dirs = dict(_db_dir_overrides)
+        for key in remove:
+            canonical = _canonical_db_path(key)
+            new_files.pop(canonical, None)
+            new_dirs.pop(canonical, None)
+        new_files.update({_canonical_db_path(k): Path(v) for k, v in (files or {}).items()})
+        new_dirs.update({_canonical_db_path(k): Path(v) for k, v in (directories or {}).items()})
+        _db_path_overrides = new_files
+        _db_dir_overrides = new_dirs
+
+
 def resolve_db_path(db_path: str | Path) -> Path:
     """Return the file a configured database path currently refers to."""
     files = _db_path_overrides
