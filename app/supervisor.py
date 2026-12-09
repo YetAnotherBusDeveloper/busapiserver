@@ -62,6 +62,11 @@ def describe_exit(returncode: int | None) -> dict[str, Any]:
     if returncode is None:
         return {"code": None, "signal": None, "crash": False}
     info: dict[str, Any] = {"code": returncode, "signal": None, "crash": False}
+    unsigned = returncode & 0xFFFFFFFF
+    if unsigned in _WINDOWS_EXIT_CODES:
+        info["signal"] = _WINDOWS_EXIT_CODES[unsigned]
+        info["crash"] = unsigned != 0xC000013A
+        return info
     if returncode < 0:
         try:
             name = signal.Signals(-returncode).name
@@ -69,11 +74,6 @@ def describe_exit(returncode: int | None) -> dict[str, Any]:
             name = f"SIG{-returncode}"
         info["signal"] = name
         info["crash"] = name in _CRASH_SIGNALS
-        return info
-    unsigned = returncode & 0xFFFFFFFF
-    if unsigned in _WINDOWS_EXIT_CODES:
-        info["signal"] = _WINDOWS_EXIT_CODES[unsigned]
-        info["crash"] = unsigned != 0xC000013A
         return info
     if 128 < returncode < 160:
         # A shell wrapper reports "killed by signal N" as 128 + N.
@@ -458,8 +458,8 @@ class Supervisor:
         LOGGER.info("supervisor stopped")
 
 
-def _resolve_cloudflared() -> str:
-    explicit = os.getenv("CLOUDFLARED_PATH")
+def _resolve_cloudflared(env: dict[str, str]) -> str:
+    explicit = env.get("CLOUDFLARED_PATH")
     if explicit:
         return explicit
     from pycloudflared.util import download, get_info
@@ -478,8 +478,17 @@ def build_connector(env: dict[str, str]) -> tuple[list[str] | None, dict[str, st
     if not token:
         return None, connector_env
     connector_env["TUNNEL_TOKEN"] = token
-    command = [_resolve_cloudflared(), "tunnel", "--no-autoupdate", "run"]
+    command = [_resolve_cloudflared(env), "tunnel", "--no-autoupdate", "run"]
     return command, connector_env
+
+
+def build_api_env(env: dict[str, str], status_file: Path | None) -> dict[str, str]:
+    # The connector token never reaches the API process: it would otherwise
+    # also start the embedded tunnel and expose itself without supervision.
+    api_env = {k: v for k, v in env.items() if k != "CLOUDFLARED_TUNNEL_TOKEN"}
+    if status_file is not None:
+        api_env["YABUS_SUPERVISOR_STATUS_FILE"] = str(status_file)
+    return api_env
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -520,9 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     env = dict(os.environ)
     connector_command, connector_env = build_connector(env)
     status_file = Path(args.status_file).resolve() if args.status_file else None
-    api_env = {k: v for k, v in env.items() if k != "CLOUDFLARED_TUNNEL_TOKEN"}
-    if status_file is not None:
-        api_env["YABUS_SUPERVISOR_STATUS_FILE"] = str(status_file)
+    api_env = build_api_env(env, status_file)
     supervisor = Supervisor(
         api_command=args.api_command,
         connector_command=connector_command,
