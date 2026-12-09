@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -436,6 +438,16 @@ CREATE TABLE IF NOT EXISTS database_version_fingerprints (
     content_hash  TEXT NOT NULL,
     checked_at    INTEGER NOT NULL
 );
+
+-- Exactly-once ingest of request analytics shipped by replica nodes. One row
+-- per (node, spool epoch); last_id is the highest spool row id already stored.
+CREATE TABLE IF NOT EXISTS replica_analytics_watermarks (
+    node_id      TEXT NOT NULL,
+    spool_epoch  TEXT NOT NULL,
+    last_id      INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    PRIMARY KEY (node_id, spool_epoch)
+);
 """
 
 DOWNLOAD_SCHEMA_SQL = """
@@ -491,8 +503,61 @@ def _configure_connection(connection: sqlite3.Connection) -> sqlite3.Connection:
     return connection
 
 
+# Replica nodes serve static data from immutable snapshot "generations" pulled
+# from the primary (see app/cluster/replica_sync.py). Rather than renaming a new
+# file over a live WAL database -- which would pair the new file with the old
+# -wal/-shm sidecars -- activation swaps this mapping, so every connection opened
+# afterwards lands in the new generation while open ones finish on the old one.
+# Keys are canonical paths of the configured files (settings.db_path, ...).
+_db_path_overrides: dict[str, Path] = {}
+_db_dir_overrides: dict[str, Path] = {}
+_db_path_overrides_lock = threading.Lock()
+
+
+def _canonical_db_path(db_path: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(db_path)))
+
+
+def set_db_path_overrides(
+    files: dict[str | Path, str | Path] | None = None,
+    directories: dict[str | Path, str | Path] | None = None,
+) -> None:
+    """Atomically replace the path overrides (``None``/empty clears them).
+
+    ``files`` maps a configured database path to the file actually opened.
+    ``directories`` maps a configured directory to a replacement directory for
+    files that have no exact mapping (per-city download databases).
+    """
+    global _db_path_overrides, _db_dir_overrides
+    new_files = {_canonical_db_path(key): Path(value) for key, value in (files or {}).items()}
+    new_dirs = {
+        _canonical_db_path(key): Path(value) for key, value in (directories or {}).items()
+    }
+    with _db_path_overrides_lock:
+        # Rebind instead of mutating so lock-free readers see either mapping whole.
+        _db_path_overrides = new_files
+        _db_dir_overrides = new_dirs
+
+
+def resolve_db_path(db_path: str | Path) -> Path:
+    """Return the file a configured database path currently refers to."""
+    files = _db_path_overrides
+    directories = _db_dir_overrides
+    if not files and not directories:
+        return Path(db_path)
+    key = _canonical_db_path(db_path)
+    override = files.get(key)
+    if override is not None:
+        return override
+    if directories:
+        directory = directories.get(os.path.dirname(key))
+        if directory is not None:
+            return directory / os.path.basename(os.fspath(db_path))
+    return Path(db_path)
+
+
 def connect(db_path: str | Path) -> sqlite3.Connection:
-    return _configure_connection(sqlite3.connect(Path(db_path)))
+    return _configure_connection(sqlite3.connect(resolve_db_path(db_path)))
 
 
 @contextmanager
@@ -512,7 +577,7 @@ def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
     mode that pragma rewrites the file header, so merely measuring a file would
     change the size/mtime that change detection records for it.
     """
-    uri = f"{Path(db_path).resolve().as_uri()}?mode=ro"
+    uri = f"{resolve_db_path(db_path).resolve().as_uri()}?mode=ro"
     connection = sqlite3.connect(uri, uri=True)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout = 5000;")
@@ -1222,7 +1287,7 @@ def _shape_digest(db_path: str | Path, table_names: tuple[str, ...]) -> str:
 def _stat_fingerprint(db_path: Path) -> tuple[int, int, int] | None:
     """Return ``(size, mtime_ns, inode)`` for a database file, or None if absent."""
     try:
-        stat_result = db_path.stat()
+        stat_result = resolve_db_path(db_path).stat()
     except OSError:
         return None
     return (
