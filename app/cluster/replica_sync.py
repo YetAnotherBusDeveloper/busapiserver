@@ -639,7 +639,8 @@ class ReplicaSynchronizer:
         size = 0
         url = f"/internal/v1/static/generations/{generation}/{item['file']}"
         client = self._client.get_sync()
-        headers = self._client.internal_headers()
+        # Byte-exact transfer: sha256 is computed over the file as published.
+        headers = {**self._client.internal_headers(), "Accept-Encoding": "identity"}
         timeout = httpx.Timeout(
             max(self._config.primary_request_timeout, 60.0),
             connect=self._config.primary_connect_timeout,
@@ -648,7 +649,7 @@ class ReplicaSynchronizer:
             if response.status_code != 200:
                 raise SyncError("download_failed", f"{item['file']}: HTTP {response.status_code}")
             with partial.open("wb") as handle:
-                for chunk in response.iter_raw(_DOWNLOAD_CHUNK):
+                for chunk in response.iter_bytes(_DOWNLOAD_CHUNK):
                     if self._stop.is_set():
                         raise SyncError("stopped", "shutdown during download")
                     size += len(chunk)
