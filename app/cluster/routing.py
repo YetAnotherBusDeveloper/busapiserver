@@ -107,7 +107,12 @@ ROUTE_RULES: tuple[RouteRule, ...] = (
     RouteRule("/account/**", P),
     RouteRule("/admin/**", P),
     RouteRule("/api/v1/auth/**", P),
-    RouteRule("/api/v1/account/**", P, note="cloud sync; future account APIs"),
+    RouteRule(
+        "/api/v1/account/**",
+        P,
+        note="cloud sync, devices/push, trip requests, reminders, integration links",
+    ),
+    RouteRule("/api/v1/integrations/**", P, note="service clients (Discord bot): links, event outbox"),
     RouteRule("/api/v1/admin/**", P),
     RouteRule("/api/v1/analytics", P),
     RouteRule("/api/v1/analytics/**", P),

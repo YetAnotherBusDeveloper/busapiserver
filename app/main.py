@@ -29,12 +29,15 @@ from app.api.bike import router as bike_router
 from app.api.journeys import router as journeys_router
 from app.api.city_buses import router as city_buses_router
 from app.api.cluster import router as cluster_router
+from app.api.integrations import router as integrations_router
 from app.city_buses import CityBusesService
 from app.cluster.config import ClusterConfig
 from app.cluster.middleware import ClusterMiddleware
 from app.cluster.runtime import ClusterRuntime
 from app.config import get_settings
 from app.eta_observations import build_collector
+from app.integrations.common import install_error_handler
+from app.integrations.engine import IntegrationEngine
 from app.db import (
     export_download_db_if_stale,
     init_app_db,
@@ -318,6 +321,19 @@ async def lifespan(app: FastAPI):
     app.state.eta_observations = eta_observations
     if eta_observations is not None:
         eta_observations.start()
+    # Arrival reminders and remote trip-request expiry write app data, so only
+    # the app-data authority runs them (a replica copy would double-deliver).
+    integration_engine = (
+        IntegrationEngine(
+            settings,
+            lambda routeid: realtime_service.get_snapshot(routeid, prefer_cached=True),
+        )
+        if cluster.is_app_data_authority and settings.reminder_engine_enabled
+        else None
+    )
+    app.state.integration_engine = integration_engine
+    if integration_engine is not None:
+        integration_engine.start()
 
     # Nothing in the app depends on the tunnel being up, so let it connect in the
     # background instead of holding startup open for it.
@@ -335,6 +351,8 @@ async def lifespan(app: FastAPI):
     finally:
         cluster.lifespan_ready = False
         scheduler_stop_event.set()
+        if integration_engine is not None:
+            await asyncio.to_thread(integration_engine.stop)
         await asyncio.to_thread(analytics_writer.close)
         if eta_observations is not None:
             await asyncio.to_thread(eta_observations.close)
@@ -420,6 +438,7 @@ def create_app(
     # primary. CORS, logging and compression all wrap it, so forwarded
     # responses get this node's CORS headers and compression.
     app.add_middleware(ClusterMiddleware)
+    install_error_handler(app)
     configure_cors(app, settings.cors_origins)
 
     @app.middleware("http")
@@ -469,6 +488,7 @@ def create_app(
     app.include_router(feedback_router)
     app.include_router(legal_router)
     app.include_router(push_router)
+    app.include_router(integrations_router)
     app.include_router(router)
     app.include_router(city_buses_router)
     app.include_router(metro_router)
