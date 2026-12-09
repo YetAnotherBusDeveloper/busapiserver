@@ -1,0 +1,350 @@
+"""Primary side of static-database replication: consistent snapshot generations.
+
+A *generation* is an immutable set of SQLite files -- the main database, the
+download database and every per-city download database -- copied with the
+SQLite online backup API (which includes committed-but-uncheckpointed WAL
+content; live files are never copied byte-wise) and verified against the
+versions recorded in ``database_versions``.
+
+Layout under ``<CLUSTER_DATA_DIR>/snapshots``::
+
+    current.json              {"generation": ..., "previous": ...}
+    <generation>/manifest.json
+    <generation>/bus.db                     (main)
+    <generation>/downloads/<download name>  (download)
+    <generation>/downloads/<city>.db        (cities)
+
+The generation id is derived from the published versions, so every replica
+that activates a generation serves exactly the versions the primary publishes.
+Replicas never compute or bump versions themselves.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import threading
+import time
+import uuid
+from typing import Any, Callable
+
+from app.db import (
+    CITY_VERSION_TABLES,
+    DOWNLOAD_VERSION_TABLES,
+    MAIN_VERSION_TABLES,
+    get_readonly_connection,
+    hash_tables,
+)
+from app.logging_utils import get_logger
+
+LOGGER = get_logger("cluster.snapshots")
+
+MANIFEST_FORMAT = 1
+GENERATION_PATTERN = re.compile(r"^[0-9a-f]{24}$")
+# Logical database names: "main", "download" or a city name.
+NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+FILE_PATTERN = re.compile(r"^(?:bus\.db|downloads/[A-Za-z][A-Za-z0-9_-]{0,63}\.db)$")
+_HASH_CHUNK = 1024 * 1024
+
+
+class SnapshotError(RuntimeError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_HASH_CHUNK)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def read_published_versions(main_db_path: Path) -> dict[str, dict[str, Any]]:
+    with get_readonly_connection(main_db_path) as connection:
+        rows = connection.execute(
+            "SELECT name, version, content_hash, updated_at FROM database_versions"
+        ).fetchall()
+    return {
+        row["name"]: {
+            "version": int(row["version"]),
+            "content_hash": row["content_hash"],
+            "updated_at": int(row["updated_at"]),
+        }
+        for row in rows
+    }
+
+
+def generation_id(entries: list[tuple[str, int, str]]) -> str:
+    canonical = json.dumps(sorted(entries), separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    with temp.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, path)
+
+
+def read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def backup_database(source: Path, target: Path) -> None:
+    """Copy one database through the SQLite online backup API.
+
+    The copy is a single read transaction on the source, so it is a consistent
+    point-in-time image including WAL content; concurrent writers are not
+    blocked (WAL mode) and the source file is never read byte-wise.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with get_readonly_connection(source) as src:
+        dst = sqlite3.connect(target)
+        try:
+            src.backup(dst)
+            dst.commit()
+        finally:
+            dst.close()
+    for suffix in ("-wal", "-shm"):
+        sidecar = target.with_name(target.name + suffix)
+        if sidecar.exists():  # pragma: no cover - backup leaves none behind
+            raise SnapshotError("backup_sidecar", f"unexpected {sidecar.name} after backup")
+
+
+class SnapshotPublisher:
+    """Builds and publishes generations. Not thread-safe by design: it runs on
+    the primary's single scheduler thread, which also runs every static sync,
+    so a build can never interleave with a sync."""
+
+    def __init__(
+        self,
+        settings,
+        snapshots_dir: Path,
+        *,
+        node_id: str,
+        exact_reconcile: Callable[[], None] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._settings = settings
+        self._dir = Path(snapshots_dir)
+        self._node_id = node_id
+        self._exact_reconcile = exact_reconcile
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._manifest: dict[str, Any] | None = None
+        self._manifest_etag: str | None = None
+        self.last_error: str | None = None
+        self.last_built_at: float | None = None
+        self._load_current()
+
+    # -- published state (read from request threads) -------------------------
+    @property
+    def manifest(self) -> dict[str, Any] | None:
+        return self._manifest
+
+    @property
+    def manifest_etag(self) -> str | None:
+        return self._manifest_etag
+
+    @property
+    def current_generation(self) -> str | None:
+        manifest = self._manifest
+        return manifest["generation"] if manifest else None
+
+    def generation_file(self, generation: str, relative: str) -> Path | None:
+        """Resolve a published file; only current and previous generations."""
+        if not GENERATION_PATTERN.fullmatch(generation) or not FILE_PATTERN.fullmatch(relative):
+            return None
+        pointer = read_json(self._dir / "current.json") or {}
+        if generation not in {pointer.get("generation"), pointer.get("previous")}:
+            return None
+        manifest = read_json(self._dir / generation / "manifest.json")
+        if not manifest or relative not in {item["file"] for item in manifest.get("files", [])}:
+            return None
+        path = self._dir / generation / relative
+        return path if path.is_file() else None
+
+    def _publish(self, manifest: dict[str, Any]) -> None:
+        self._manifest = manifest
+        self._manifest_etag = f'"{manifest["generation"]}"'
+
+    def _load_current(self) -> None:
+        pointer = read_json(self._dir / "current.json")
+        if not pointer:
+            return
+        generation = pointer.get("generation")
+        if not isinstance(generation, str) or not GENERATION_PATTERN.fullmatch(generation):
+            return
+        manifest = read_json(self._dir / generation / "manifest.json")
+        if manifest and manifest.get("generation") == generation:
+            self._publish(manifest)
+
+    # -- building --------------------------------------------------------------
+    def _targets(self, versions: dict[str, dict[str, Any]]):
+        settings = self._settings
+        targets: list[tuple[str, Path, str, tuple[str, ...]]] = []
+        if "main" in versions and Path(settings.db_path).exists():
+            targets.append(("main", Path(settings.db_path), "bus.db", MAIN_VERSION_TABLES))
+        download_path = Path(settings.download_db_path)
+        if "download" in versions and download_path.exists():
+            targets.append(
+                ("download", download_path, f"downloads/{download_path.name}", DOWNLOAD_VERSION_TABLES)
+            )
+        for name in sorted(versions):
+            if name in ("main", "download") or not NAME_PATTERN.fullmatch(name):
+                continue
+            city_path = Path(settings.city_db_path(name))
+            if city_path.exists():
+                targets.append((name, city_path, f"downloads/{name}.db", CITY_VERSION_TABLES))
+        return targets
+
+    def ensure_current(self) -> str | None:
+        """Publish a generation matching the current versions; build if needed.
+
+        Returns the published generation id (or None when there is nothing to
+        publish yet). Errors are recorded in ``last_error`` and re-raised.
+        """
+        with self._lock:
+            try:
+                result = self._ensure_current(allow_reconcile=True)
+                self.last_error = None
+                return result
+            except SnapshotError as exc:
+                self.last_error = exc.code
+                raise
+            except Exception:
+                self.last_error = "build_failed"
+                raise
+
+    def _ensure_current(self, *, allow_reconcile: bool) -> str | None:
+        main_path = Path(self._settings.db_path)
+        if not main_path.exists():
+            return None
+        versions = read_published_versions(main_path)
+        targets = self._targets(versions)
+        if not any(name == "main" for name, *_ in targets):
+            return None
+        entries = [(name, versions[name]["version"], versions[name]["content_hash"]) for name, *_ in targets]
+        generation = generation_id(entries)
+        if self.current_generation == generation:
+            return generation
+
+        existing = read_json(self._dir / generation / "manifest.json")
+        if existing and existing.get("generation") == generation:
+            self._activate(generation, existing)
+            return generation
+
+        try:
+            manifest = self._build(generation, versions, targets)
+        except SnapshotError as exc:
+            if exc.code == "content_mismatch" and allow_reconcile and self._exact_reconcile:
+                # The stored hash was stale (versions were trusted from file
+                # fingerprints). Re-hash exactly -- which bumps the version if
+                # the data really changed -- and build once more.
+                LOGGER.warning("snapshot verification mismatch; running exact version reconcile")
+                self._exact_reconcile()
+                return self._ensure_current(allow_reconcile=False)
+            raise
+        self._activate(generation, manifest)
+        return generation
+
+    def _build(self, generation, versions, targets) -> dict[str, Any]:
+        started = time.perf_counter()
+        self._dir.mkdir(parents=True, exist_ok=True)
+        build_dir = self._dir / f".build-{generation}-{uuid.uuid4().hex[:8]}"
+        build_dir.mkdir()
+        try:
+            for _name, source, relative, _tables in targets:
+                backup_database(source, build_dir / relative)
+
+            # The copied main database carries the authoritative versions.
+            copied_versions = read_published_versions(build_dir / "bus.db")
+            for name, *_ in targets:
+                expected = versions[name]
+                got = copied_versions.get(name)
+                if not got or got["version"] != expected["version"] or got["content_hash"] != expected["content_hash"]:
+                    raise SnapshotError(
+                        "versions_changed", f"database_versions changed during snapshot ({name})"
+                    )
+
+            files = []
+            for name, _source, relative, tables in targets:
+                path = build_dir / relative
+                content_hash = hash_tables(path, tables)
+                if content_hash != versions[name]["content_hash"]:
+                    raise SnapshotError(
+                        "content_mismatch", f"content hash of {name} does not match its version"
+                    )
+                files.append(
+                    {
+                        "name": name,
+                        "file": relative,
+                        "version": versions[name]["version"],
+                        "content_hash": versions[name]["content_hash"],
+                        "updated_at": versions[name]["updated_at"],
+                        "sha256": sha256_file(path),
+                        "size": path.stat().st_size,
+                    }
+                )
+
+            manifest = {
+                "format": MANIFEST_FORMAT,
+                "generation": generation,
+                "created_at": int(self._clock()),
+                "primary_node_id": self._node_id,
+                "files": files,
+            }
+            atomic_write_json(build_dir / "manifest.json", manifest)
+            final_dir = self._dir / generation
+            if final_dir.exists():
+                shutil.rmtree(final_dir)
+            os.replace(build_dir, final_dir)
+        except BaseException:
+            shutil.rmtree(build_dir, ignore_errors=True)
+            raise
+        self.last_built_at = self._clock()
+        LOGGER.info(
+            "static snapshot built generation=%s files=%d duration_s=%.1f",
+            generation,
+            len(files),
+            time.perf_counter() - started,
+        )
+        return manifest
+
+    def _activate(self, generation: str, manifest: dict[str, Any]) -> None:
+        pointer = read_json(self._dir / "current.json") or {}
+        previous = pointer.get("generation")
+        if previous == generation:
+            previous = pointer.get("previous")
+        atomic_write_json(
+            self._dir / "current.json",
+            {"generation": generation, "previous": previous, "published_at": int(self._clock())},
+        )
+        self._publish(manifest)
+        LOGGER.info("static snapshot published generation=%s previous=%s", generation, previous)
+        self._collect_garbage({generation, previous})
+
+    def _collect_garbage(self, keep: set[str | None]) -> None:
+        for child in self._dir.iterdir():
+            if not child.is_dir() or child.name in keep:
+                continue
+            if child.name.startswith(".build-") or GENERATION_PATTERN.fullmatch(child.name):
+                shutil.rmtree(child, ignore_errors=True)

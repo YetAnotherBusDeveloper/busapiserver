@@ -142,7 +142,8 @@ class ClusterMiddleware:
                     forwarded_by = value.decode("latin-1")
                 continue
             clean_headers.append((key, value))
-        scope = dict(scope)
+        # Mutate in place: the router records the matched route in this same
+        # scope, and the outer logging/analytics middleware reads it from there.
         scope["headers"] = clean_headers
         state = scope.setdefault("state", {})
 

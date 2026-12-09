@@ -28,7 +28,11 @@ from app.api.rail import router as rail_router
 from app.api.bike import router as bike_router
 from app.api.journeys import router as journeys_router
 from app.api.city_buses import router as city_buses_router
+from app.api.cluster import router as cluster_router
 from app.city_buses import CityBusesService
+from app.cluster.config import ClusterConfig
+from app.cluster.middleware import ClusterMiddleware
+from app.cluster.runtime import ClusterRuntime
 from app.config import get_settings
 from app.eta_observations import build_collector
 from app.db import (
@@ -66,7 +70,7 @@ def _next_monday_4am(now: datetime) -> datetime:
     return scheduled
 
 
-def _reconcile_database_versions(settings) -> None:
+def _reconcile_database_versions(settings, *, exact: bool = False) -> None:
     """Rebuild the download database and republish version numbers if data changed.
 
     Runs after startup rather than during it. The stored versions are already
@@ -74,6 +78,10 @@ def _reconcile_database_versions(settings) -> None:
     refreshes versions itself -- so this exists to catch a database replaced out
     of band while the server was down. Hashing 2.7 million rows to discover
     "nothing changed" is not worth blocking startup for.
+
+    ``exact`` re-hashes everything instead of trusting file fingerprints; the
+    snapshot publisher uses it when a copied database does not match its
+    recorded content hash.
     """
     started = time.perf_counter()
     if export_download_db_if_stale(
@@ -89,21 +97,38 @@ def _reconcile_database_versions(settings) -> None:
             if settings.city_db_path(city).exists()
         },
         app_db_path=settings.app_db_path,
-        trust_fingerprints=True,
+        trust_fingerprints=not exact,
     )
     LOGGER.info(
         "database versions reconciled in %.2fs", time.perf_counter() - started
     )
 
 
+def _publish_static_snapshot(app: FastAPI) -> None:
+    """Primary in a cluster: publish a replica snapshot of the current versions.
+
+    Runs on the scheduler thread, which is also the only thread that runs static
+    syncs, so a snapshot never interleaves with a sync.
+    """
+    cluster = getattr(app.state, "cluster", None)
+    if cluster is not None:
+        cluster.after_static_change()
+
+
 def _run_weekly_static_sync(app: FastAPI, stop_event: threading.Event) -> None:
     settings = app.state.settings
     coordinator: StaticSyncCoordinator = app.state.static_sync_coordinator
+    cluster = getattr(app.state, "cluster", None)
+    snapshot_interval = (
+        cluster.config.snapshot_check_interval if cluster is not None else None
+    )
 
     try:
         _reconcile_database_versions(settings)
     except Exception as exc:
         LOGGER.exception("database version reconcile failed: %s", exc)
+    _publish_static_snapshot(app)
+    next_snapshot_check = time.monotonic() + (snapshot_interval or 0)
 
     while not stop_event.is_set():
         now = datetime.now()
@@ -122,6 +147,10 @@ def _run_weekly_static_sync(app: FastAPI, stop_event: threading.Event) -> None:
             if coordinator.wait_for_trigger(timeout=min(_SCHEDULER_TICK_SECONDS, remaining)):
                 triggered = True
                 break
+            if snapshot_interval and time.monotonic() >= next_snapshot_check:
+                # Catches versions changed outside this thread's own syncs.
+                _publish_static_snapshot(app)
+                next_snapshot_check = time.monotonic() + snapshot_interval
 
         if stop_event.is_set():
             break
@@ -130,6 +159,7 @@ def _run_weekly_static_sync(app: FastAPI, stop_event: threading.Event) -> None:
             coordinator.run_claimed(
                 lambda *, cities, force: sync_static(settings, cities=cities, force=force)
             )
+            _publish_static_snapshot(app)
             continue
 
         try:
@@ -138,6 +168,7 @@ def _run_weekly_static_sync(app: FastAPI, stop_event: threading.Event) -> None:
             sync_static(settings)
             coordinator.finish()
             LOGGER.info("weekly static sync completed")
+            _publish_static_snapshot(app)
         except Exception as exc:
             coordinator.finish(exc)
             LOGGER.exception("weekly static sync failed: %s", exc)
@@ -147,7 +178,18 @@ def _run_weekly_static_sync(app: FastAPI, stop_event: threading.Event) -> None:
 
 
 async def _start_tunnel(app: FastAPI, token: str) -> None:
+    """Embedded (single-process) tunnel connector.
+
+    Kept for single-server deployments. Multi-server deployments should run
+    the connector under ``python -m app.supervisor`` instead, which only
+    exposes the node while it is ready and restarts the connector on crashes.
+    """
     try:
+        cluster = getattr(app.state, "cluster", None)
+        if cluster is not None and cluster.config.is_replica:
+            # Never put an uninitialised replica behind the shared hostname.
+            while not cluster.readiness()[0]:
+                await asyncio.sleep(2)
         from pycloudflared import Tunnel
 
         LOGGER.info("Starting Cloudflare tunnel...")
@@ -199,15 +241,25 @@ def _record_request_analytics_safe(request: Request, path: str, status_code: int
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    settings = get_settings()
+    settings = app.state.settings
     log_dir = setup_logging(settings.project_dir)
-    init_db(settings.db_path)
-    init_app_db(settings.app_db_path)
-    # One-time migration for deployments that stored application data in the
-    # static database. Moves auth/analytics/announcement/feedback/sync rows into
-    # the dedicated application database and drops the legacy tables.
-    if migrate_app_tables_from_main(settings.db_path, settings.app_db_path):
-        LOGGER.info("migrated legacy application tables into app db")
+    cluster = ClusterRuntime(
+        settings, app.state.cluster_config, **(app.state.cluster_options or {})
+    )
+    if cluster.is_app_data_authority:
+        init_db(settings.db_path)
+        init_app_db(settings.app_db_path)
+        # One-time migration for deployments that stored application data in the
+        # static database. Moves auth/analytics/announcement/feedback/sync rows into
+        # the dedicated application database and drops the legacy tables.
+        if migrate_app_tables_from_main(settings.db_path, settings.app_db_path):
+            LOGGER.info("migrated legacy application tables into app db")
+    else:
+        # A replica never opens app.db: account data is served by the primary,
+        # and static data comes from snapshot generations pulled from it.
+        app.state.auth_token_resolver = cluster.auth_token_resolver
+    cluster.startup()
+    app.state.cluster = cluster
 
     # The download db export and version refresh run in the scheduler thread
     # once startup completes -- see _reconcile_database_versions.
@@ -233,14 +285,19 @@ async def lifespan(app: FastAPI):
     )
     scheduler_stop_event = threading.Event()
     static_sync_coordinator = StaticSyncCoordinator()
-    scheduler_thread = threading.Thread(
-        target=_run_weekly_static_sync,
-        args=(app, scheduler_stop_event),
-        daemon=True,
-        name="weekly-static-sync",
+    # Static sync, version publication and snapshot publishing are primary-only:
+    # replicas must never generate or bump versions themselves.
+    scheduler_thread = (
+        threading.Thread(
+            target=_run_weekly_static_sync,
+            args=(app, scheduler_stop_event),
+            daemon=True,
+            name="weekly-static-sync",
+        )
+        if cluster.is_app_data_authority
+        else None
     )
 
-    app.state.settings = settings
     app.state.static_sync_coordinator = static_sync_coordinator
     app.state.log_dir = log_dir
     app.state.token_manager = token_manager
@@ -254,7 +311,8 @@ async def lifespan(app: FastAPI):
     app.state.scheduler_thread = scheduler_thread
     app.state.tunnel = None
     app.state.tunnel_task = None
-    analytics_writer = AnalyticsWriter(settings.app_db_path)
+    # Replicas record into a local spool that is shipped to the primary.
+    analytics_writer = AnalyticsWriter(cluster.analytics_db_path)
     app.state.analytics_writer = analytics_writer
     analytics_writer.start()
     app.state.eta_observations = eta_observations
@@ -267,17 +325,23 @@ async def lifespan(app: FastAPI):
     if tunnel_token:
         app.state.tunnel_task = asyncio.create_task(_start_tunnel(app, tunnel_token))
 
-    scheduler_thread.start()
+    if scheduler_thread is not None:
+        scheduler_thread.start()
 
     try:
-        async with mcp_lifespan():
+        async with app.state.mcp_lifespan():
+            cluster.lifespan_ready = True
             yield
     finally:
+        cluster.lifespan_ready = False
         scheduler_stop_event.set()
         await asyncio.to_thread(analytics_writer.close)
         if eta_observations is not None:
             await asyncio.to_thread(eta_observations.close)
-        scheduler_thread.join(timeout=5)
+        if scheduler_thread is not None:
+            scheduler_thread.join(timeout=5)
+        await asyncio.to_thread(cluster.shutdown)
+        await cluster.ashutdown()
         ntpc_opendata_client.close()
         taichung_ebus_client.close()
         tdx_client.close()
@@ -297,15 +361,6 @@ async def lifespan(app: FastAPI):
             except Exception as exc:
                 LOGGER.exception("Failed to stop Cloudflare tunnel: %s", exc)
         shutdown_logging()
-
-
-app = FastAPI(
-    title="Bus API Server",
-    lifespan=lifespan,
-    docs_url="/info/docs",
-    redoc_url="/info/redoc",
-    openapi_url="/info/openapi.json",
-)
 
 
 def configure_cors(app: FastAPI, origins: Sequence[str]) -> None:
@@ -334,70 +389,107 @@ def configure_response_compression(app: FastAPI) -> None:
     )
 
 
+def create_app(
+    settings=None,
+    *,
+    cluster_config: ClusterConfig | None = None,
+    cluster_options: dict | None = None,
+) -> FastAPI:
+    """Build the API application.
+
+    ``cluster_config`` defaults to ``ClusterConfig.from_env``; with no cluster
+    variables set the node is a primary and behaves as a single server.
+    ``cluster_options`` is passed to ``ClusterRuntime`` (tests inject HTTP
+    transports there).
+    """
+    settings = settings or get_settings()
+    cluster_config = cluster_config or ClusterConfig.from_env(settings)
+
+    app = FastAPI(
+        title="Bus API Server",
+        lifespan=lifespan,
+        docs_url="/info/docs",
+        redoc_url="/info/redoc",
+        openapi_url="/info/openapi.json",
+    )
+    app.state.settings = settings
+    app.state.cluster_config = cluster_config
+    app.state.cluster_options = cluster_options
+
+    # Innermost: decides per request whether a replica forwards it to the
+    # primary. CORS, logging and compression all wrap it, so forwarded
+    # responses get this node's CORS headers and compression.
+    app.add_middleware(ClusterMiddleware)
+    configure_cors(app, settings.cors_origins)
+
+    @app.middleware("http")
+    async def log_requests(request: Request, call_next):
+        started_at = time.perf_counter()
+        client_host = request.client.host if request.client else "unknown"
+        path = request.url.path
+        status_code = 500
+
+        try:
+            with request_budget(settings.realtime_request_budget_seconds):
+                response = await call_next(request)
+            status_code = response.status_code
+        except Exception:
+            duration_ms = (time.perf_counter() - started_at) * 1000
+            LOGGER.exception(
+                "request failed method=%s path=%s client=%s duration_ms=%.1f",
+                request.method,
+                path,
+                client_host,
+                duration_ms,
+            )
+            _record_request_analytics_safe(request, path, status_code)
+            raise
+
+        duration_ms = (time.perf_counter() - started_at) * 1000
+        # Health probes run every few seconds; only failures are worth a line.
+        if not (path.startswith("/health/") and status_code < 400):
+            LOGGER.info(
+                "request method=%s path=%s status=%s client=%s duration_ms=%.1f",
+                request.method,
+                path,
+                status_code,
+                client_host,
+                duration_ms,
+            )
+        _record_request_analytics_safe(request, path, status_code)
+        return response
+
+    configure_response_compression(app)
+    app.include_router(cluster_router)
+    app.include_router(auth_router)
+    app.include_router(admin_router)
+    app.include_router(analytics_router)
+    app.include_router(announcements_router)
+    app.include_router(account_sync_router)
+    app.include_router(feedback_router)
+    app.include_router(legal_router)
+    app.include_router(push_router)
+    app.include_router(router)
+    app.include_router(city_buses_router)
+    app.include_router(metro_router)
+    app.include_router(rail_router)
+    app.include_router(bike_router)
+    app.include_router(journeys_router)
+    app.mount(
+        "/landing-assets",
+        StaticFiles(directory=WEB_ROOT / "landing-assets"),
+        name="landing-assets",
+    )
+
+    # Keep this last: the MCP ASGI app handles its protocol and OAuth routes after
+    # FastAPI has matched the existing REST API and web pages.
+    from app.mcp_server import install_mcp
+
+    app.state.mcp_lifespan = install_mcp(app, settings)
+    return app
+
+
 settings = get_settings()
 # get_settings() is lru_cache'd so this returns the same instance used in lifespan.
-configure_cors(app, settings.cors_origins)
-
-
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    started_at = time.perf_counter()
-    client_host = request.client.host if request.client else "unknown"
-    path = request.url.path
-    status_code = 500
-
-    try:
-        with request_budget(settings.realtime_request_budget_seconds):
-            response = await call_next(request)
-        status_code = response.status_code
-    except Exception:
-        duration_ms = (time.perf_counter() - started_at) * 1000
-        LOGGER.exception(
-            "request failed method=%s path=%s client=%s duration_ms=%.1f",
-            request.method,
-            path,
-            client_host,
-            duration_ms,
-        )
-        _record_request_analytics_safe(request, path, status_code)
-        raise
-
-    duration_ms = (time.perf_counter() - started_at) * 1000
-    LOGGER.info(
-        "request method=%s path=%s status=%s client=%s duration_ms=%.1f",
-        request.method,
-        path,
-        status_code,
-        client_host,
-        duration_ms,
-    )
-    _record_request_analytics_safe(request, path, status_code)
-    return response
-
-
-configure_response_compression(app)
-app.include_router(auth_router)
-app.include_router(admin_router)
-app.include_router(analytics_router)
-app.include_router(announcements_router)
-app.include_router(account_sync_router)
-app.include_router(feedback_router)
-app.include_router(legal_router)
-app.include_router(push_router)
-app.include_router(router)
-app.include_router(city_buses_router)
-app.include_router(metro_router)
-app.include_router(rail_router)
-app.include_router(bike_router)
-app.include_router(journeys_router)
-app.mount(
-    "/landing-assets",
-    StaticFiles(directory=WEB_ROOT / "landing-assets"),
-    name="landing-assets",
-)
-
-# Keep this last: the MCP ASGI app handles its protocol and OAuth routes after
-# FastAPI has matched the existing REST API and web pages.
-from app.mcp_server import install_mcp
-
-mcp_lifespan = install_mcp(app, settings)
+app = create_app(settings)
+mcp_lifespan = app.state.mcp_lifespan

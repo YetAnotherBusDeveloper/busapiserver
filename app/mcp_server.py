@@ -545,8 +545,12 @@ def install_mcp(api_app, settings):
 
     @asynccontextmanager
     async def lifespan():
-        provider.initialize()
-        await asyncio.to_thread(bootstrap_review_account, settings)
+        # Both write app.db, which only the primary may touch. A replica
+        # forwards every personal-MCP and OAuth request to the primary.
+        cluster = getattr(api_app.state, "cluster", None)
+        if cluster is None or cluster.is_app_data_authority:
+            provider.initialize()
+            await asyncio.to_thread(bootstrap_review_account, settings)
         async with personal.session_manager.run(), public.session_manager.run():
             yield
 
