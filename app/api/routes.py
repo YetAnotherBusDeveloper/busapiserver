@@ -14,7 +14,15 @@ import requests
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 
-from app.db import get_connection, load_database_version, load_path_points, load_route_static, path_exists, route_exists
+from app.db import (
+    get_connection,
+    load_database_version,
+    load_path_points,
+    load_route_static,
+    path_exists,
+    resolve_db_path,
+    route_exists,
+)
 from app.config import CITY_NAME_TO_PREFIX, CITY_PREFIX_TO_NAME, guess_city_from_routeid
 from app.logging_utils import get_logger
 from app.rate_limit import enforce_rate_limit
@@ -419,7 +427,8 @@ def brand_icon() -> FileResponse:
 
 @router.get("/downloads/bus.db")
 def download_bus_db(request: Request) -> FileResponse:
-    db_path = request.app.state.settings.download_db_path
+    # resolve_db_path: replicas serve the active snapshot generation.
+    db_path = resolve_db_path(request.app.state.settings.download_db_path)
     if not db_path.exists():
         raise HTTPException(status_code=404, detail="bus.db does not exist yet.")
     return FileResponse(db_path, filename="bus.db")
@@ -430,7 +439,7 @@ def download_city_db(name: str, request: Request) -> FileResponse:
     if not _download_name_pattern.fullmatch(name):
         raise HTTPException(status_code=404, detail="Invalid download database name.")
 
-    db_path = request.app.state.settings.download_db_path.parent / f"{name}.db"
+    db_path = resolve_db_path(request.app.state.settings.download_db_path.parent / f"{name}.db")
     if not db_path.exists():
         raise HTTPException(status_code=404, detail=f"{name}.db does not exist yet.")
     return FileResponse(db_path, filename=f"{name}.db")

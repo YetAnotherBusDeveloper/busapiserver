@@ -7,5 +7,7 @@ Brotli>=1.2.1,<2.0; platform_python_implementation == "CPython"
 brotlicffi>=1.2.1.0,<2.0; platform_python_implementation != "CPython"
 packaging>=24.2,<27.0
 requests>=2.31,<3.0
+# Replica -> primary forwarding, introspection and snapshot sync.
+httpx>=0.27,<1.0
 google-auth>=2.38,<3.0
 git+https://github.com/AvianJay/pycloudflared.git

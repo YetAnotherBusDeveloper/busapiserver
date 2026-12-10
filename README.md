@@ -239,6 +239,106 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 啟動後可於 `/info/docs`（Swagger UI）或 `/info/redoc`（ReDoc）瀏覽完整、即時的 API 規格。
 
+## 多伺服器部署（Primary／Replica）
+
+未設定任何叢集變數時，伺服器就是單一 primary，行為與過去完全相同。需要多台機器分擔公開流量時，可以把節點分成兩種角色：
+
+| 角色 | 職責 |
+| --- | --- |
+| `primary`（預設） | `app.db` 的唯一寫入者（帳號、OAuth、裝置權杖、雲端同步、公告／反應、回饋、推播訂閱、管理後台、個人 MCP）；唯一執行 TDX 靜態同步、產生版本號、發佈靜態資料快照 |
+| `replica` | 自行提供路線／站牌、即時到站、車輛、時刻表、搜尋、資料庫下載等公開功能；即時資料**直接向 TDX 取得**；帳號相關請求轉送給 primary；定期從 primary 同步靜態資料庫；不保留任何可寫的使用者資料副本 |
+
+### 設定
+
+```env
+# primary
+SERVER_ROLE=primary
+SERVER_NODE_ID=1
+PRIMARY_INTERNAL_TOKEN=<至少 32 字元的隨機字串，所有節點相同>
+
+# replica
+SERVER_ROLE=replica
+SERVER_NODE_ID=2
+PRIMARY_SERVER_URL=https://primary.internal.example   # primary 專用端點
+PRIMARY_INTERNAL_TOKEN=<與 primary 相同>
+REPLICA_SYNC_INTERVAL=300
+```
+
+- `PRIMARY_INTERNAL_TOKEN` 可用 `python -c "import secrets; print(secrets.token_urlsafe(48))"` 產生，請當成密碼保管、不要提交到版本控制。primary 只有在設定此值後才會開放內部 API 與發佈快照。
+- `PRIMARY_SERVER_URL` **必須是 primary 專用的端點**（內網位址、VPN、或只指向 primary 的獨立 hostname），**不可**使用共用的公開 Cloudflare Tunnel hostname：透過共用 hostname 轉送的請求可能又被分配到 replica 自己（迴圈），內部權杖也會經過公開邊緣。啟動時若它的主機名與 `AUTH_PUBLIC_BASE_URL`、`APP_PUBLIC_BASE_URL` 或 `CLUSTER_PUBLIC_HOSTNAMES` 相同會直接拒絕啟動；URL 不可含帳密、路徑、query；非私有位址必須使用 https（可用 `PRIMARY_ALLOW_INSECURE_HTTP=1` 明確放寬）。
+- 所有節點使用同一組 TDX、OAuth、FCM 設定（OAuth callback 仍以 `AUTH_PUBLIC_BASE_URL` 為準，流程可以在不同節點開始與結束，因為 state 都存在 primary）。
+
+### 內部通訊與安全模型
+
+- replica 轉送請求時保留 method、路徑、query、body、`Authorization`、Cookie 與其他標頭，並加上 `x-yabus-internal-token`、`x-yabus-forwarded-by`、`X-Forwarded-Host/Proto`（以及原本沒有時的 `CF-Connecting-IP`）。primary 用常數時間比對權杖，通過後還原原始 Host／scheme，並在回應加上 `x-yabus-served-by`。回應的狀態碼、`Set-Cookie`、`Location`（不跟隨 redirect）與其他標頭原樣傳回。
+- 轉送用的 HTTP client 不保存 cookie、不讀取系統 proxy 設定、不跟隨 redirect；body 上限 `PRIMARY_FORWARD_MAX_BODY_BYTES`。
+- 任何節點都會先移除外部請求帶的 `x-yabus-*` 標頭；replica 收到帶 `x-yabus-forwarded-by` 的請求一律回 `508 forwarding_loop_detected`。
+- `/internal/v1/*` 只在 primary、且帶正確內部權杖時存在，其餘情況回 404。
+
+### 哪些請求會轉送給 primary
+
+分類集中在 `app/cluster/routing.py` 的 `ROUTE_RULES`（第一條符合的規則生效）：
+
+- `PRIMARY`：`/api/v1/auth/**`、`/api/v1/account/**`、`/api/v1/admin/**`、`/api/v1/announcements[/**]`、`/api/v1/feedback`、`/api/v1/push/fcm-token`、`/api/v1/analytics`、`/account`、`/admin/**`、個人 MCP 與 OAuth（`/mcp`、`/authorize`、`/token`、`/register`、`/revoke`、`/oauth/**`、`/.well-known/oauth-*`）。
+- `PUBLIC`：公開交通資料、下載、靜態頁面、`/mcp/public`、`/api/v1/push/public-config`。
+- `NODE`／`NODE_ADMIN`：健康檢查、服務狀態、內部 API；`/api/v1/admin/eta-observations`（各節點自己的 ETA 收集器狀態，管理員身分必須即時向 primary 驗證）。
+
+**新增會讀寫 `app.db` 的端點時**（例如 Discord bot 的帳號連結、雲端收藏、到站提醒訂閱、裝置管理、遠端行程追蹤、通知派送）：放在既有的 `/api/v1/account/**`、`/api/v1/auth/**` 或 `/api/v1/admin/**` 之下即可自動轉送；否則在 `ROUTE_RULES` 中、任何較寬的 `PUBLIC` 規則之前加一條 `Policy.PRIMARY` 規則。會寫入 app data 的背景工作（提醒派送、通知 fan-out）只能在 `ClusterRuntime.is_app_data_authority` 為真（primary）時執行。`test_cluster_config.py` 會檢查每個已註冊的路由都有明確規則，漏掉時測試會失敗。
+
+### Guest mode（primary 無法連線時）
+
+- replica 以背景探測（`/internal/v1/status`，並確認對方角色真的是 primary）加上轉送結果判斷 primary 狀態，具遲滯（`PRIMARY_FAILURE_THRESHOLD`／`PRIMARY_RECOVERY_THRESHOLD`）；primary 恢復後自動回到正常模式。
+- 帳號相關請求回 `503`，body 為 `{"detail": "...", "code": "primary_unavailable"}` 並附 `Retry-After`；**不會**因為 primary 無法連線而回 401，也不會撤銷或作廢任何權杖。判定不可用後直接回 503，不再等待逾時。
+- 公開端點照常服務。帶權杖的請求在 replica 上只用來選擇速率限制的桶：權杖透過 primary 驗證並短暫快取（`AUTH_INTROSPECTION_CACHE_TTL`），快取未命中時先以匿名身分處理、背景補驗證，所以 primary 停機不會讓公開請求變慢；無法驗證的權杖一律視為匿名，絕不給予任何權限。
+- 需要管理員的節點端點必須即時驗證，無法驗證時回 503。
+- `GET /api/v1/service-status` 回報角色、節點 ID、`mode`（`normal`／`guest`）、各功能是否可用、primary 狀態、靜態資料 generation／版本／最後同步時間／錯誤代碼、tunnel supervisor 狀態；不含任何網址、權杖或檔案路徑。
+
+### 靜態資料同步
+
+- primary 照舊執行每週 TDX 同步與版本計算。設定 `PRIMARY_INTERNAL_TOKEN` 後，排程執行緒會在啟動對帳後、每次同步後、以及每分鐘檢查一次，以 **SQLite 線上備份 API**（包含尚未 checkpoint 的 WAL 內容；不會直接複製正在使用的資料庫檔）建立快照：主資料庫、下載資料庫、各縣市資料庫為同一個 generation。備份出來的檔案只當暫存：會先刪除該檔案靜態 schema 沒定義的所有資料表／view／trigger（例如舊版部署留在 `bus.db` 的帳號資料表），再以 `VACUUM INTO` 重建成新檔，讓已刪除的資料（包括啟動遷移時 `DROP` 掉的舊帳號資料殘留在釋放頁中的內容）不會跟著分發到 replica。複本的 `database_versions` 與每個檔案的內容雜湊都會再驗證一次，附上 SHA-256 與大小寫入 manifest，原子地發佈（保留目前與前一個 generation）。快照與同步跑在同一條執行緒上，不會交錯。
+- replica 每 `REPLICA_SYNC_INTERVAL` 秒（±10% 抖動）以 ETag 檢查 manifest；有新 generation 時先檢查磁碟空間，串流下載到暫存目錄並驗證大小、SHA-256、`PRAGMA integrity_check`（`REPLICA_SYNC_INTEGRITY_CHECK=quick` 可改 quick_check）、版本與 manifest 一致，接著把節點本地執行狀態併入，最後**切換新連線使用的路徑**完成啟用：每個 generation 放在獨立目錄，不會把檔案改名蓋過仍有連線或 `-wal`／`-shm` 的資料庫，正在進行的請求在舊 generation 上完成。`active.json` 記錄目前與前一個（last-known-good）generation，重啟後不需 primary 即可繼續服務。
+- 失敗時保留目前的 generation，以指數退避加 full jitter（`REPLICA_SYNC_RETRY_BASE`～`REPLICA_SYNC_RETRY_MAX`）重試；同一節點的同步不會重疊。replica 從不自行計算或遞增版本；若 primary 發佈較低的版本（例如從備份還原）會記錄警告並跟隨 primary。
+- **節點本地執行狀態**：`stop_travel_times` 中 `source='eta'` 的列是各節點從即時 ETA 學到的旅行時間，`tdx_fetch_state` 中非 `static:*` 的列是各節點的即時抓取紀錄，兩者都不從 primary 複製。啟用新 generation 時，本機的列會帶入新 generation（本機優先；primary 的列只補本機沒有的區段；路線已不存在的列會隨外鍵刪除）；複製之後、切換之前寫入舊 generation 的資料，會在 `REPLICA_ACTIVATION_GRACE` 秒後以樣本數加權的精確差量補進新 generation。從單機轉成 replica 時，第一次啟用會帶入原本 `bus.db` 學到的旅行時間。
+- 每個 generation 約佔一份完整資料庫的空間；primary 另外保留兩份快照，replica 保留兩個 generation。建立快照時暫時需要多一份資料庫大小的磁碟空間（暫存備份加上 `VACUUM INTO` 的輸出）。舊格式（未經上述清理）的 generation 不會被載入、重用、保留為前一版或提供下載，primary 下次發佈時會刪除。資料放在 `CLUSTER_DATA_DIR`（預設 `bus.db` 同目錄下的 `cluster/`）。
+
+### 其他背景工作
+
+- 只在 primary：TDX 靜態同步、版本產生、管理員觸發的同步、`app.db` 初始化與一次性遷移、MCP OAuth 初始化與審查帳號建立。
+- replica：靜態資料同步、primary 監測、即時資料（各自向 TDX 取得，快取、批次、部分 ETA、過期備援、預算、重試節流、車輛備援、旅行時間學習都照舊）。
+- `ETA_OBSERVATIONS_ENABLED` 依節點各自設定。
+- 請求分析：replica 先寫入本機 spool（`REPLICA_ANALYTICS_SPOOL_MAX_ROWS` 上限，超過時丟棄最舊的並計數），背景每 `REPLICA_ANALYTICS_SHIP_INTERVAL` 秒依序送給 primary；primary 以（節點、spool epoch、最後 id）水位確保同一批不會重複計入。送出失敗不影響請求。
+
+### 健康檢查與 Cloudflare Tunnel watchdog
+
+- `GET /health/live`：程序存活。`GET /health/ready`：啟動完成且有可用的靜態資料（replica 必須已啟用 generation）時回 200，否則 503。primary 停機**不會**讓 replica 變成未就緒。兩者不受速率限制、不記錄分析，成功時也不寫應用程式的請求日誌。
+- 多節點建議改用獨立於 API 程序之外的 supervisor 啟動，而不是 `app/main.py` 內建的 pycloudflared：
+
+```bash
+# 預設以 uvicorn app.main:app --host $API_HOST --port $API_PORT 啟動 API。
+# 權杖與 SUPERVISOR_* 設定可放在環境變數或專案的 .env（環境變數優先，與 API 相同）。
+CLOUDFLARED_TUNNEL_TOKEN=<tunnel token> YABUS_SUPERVISOR_STATUS_FILE=./cluster/supervisor.json \
+  python -m app.supervisor
+# 或自訂 API 指令
+python -m app.supervisor -- uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+- supervisor 只在 `/health/ready` 連續成功 `SUPERVISOR_RECOVERY_THRESHOLD`（預設 3）次後才啟動 cloudflared connector；連續失敗 `SUPERVISOR_FAILURE_THRESHOLD`（預設 3）次、API 崩潰（含 SIGSEGV／Windows access violation，會記錄解碼後的結束原因）、結束或卡住（`SUPERVISOR_HANG_TIMEOUT` 秒沒有回應，會被強制終止並重啟）時立即停止 connector。子程序以退避重啟；收到 SIGTERM／Ctrl+C 時先停 connector 再停 API。tunnel 權杖只透過環境變數 `TUNNEL_TOKEN` 交給 cloudflared（不出現在命令列；`.env` 中的其他秘密不會傳給 cloudflared）。supervisor 啟動的 API 程序會帶有 `YABUS_SUPERVISED=1`，且 `CLOUDFLARED_TUNNEL_TOKEN` 被設為空字串——API 載入 `.env` 時只補上**未設定**的變數，因此即使權杖寫在 `.env`，內建 tunnel 也不會和 supervisor 的 connector 同時啟動。cloudflared 執行檔可用 `CLOUDFLARED_PATH` 指定，否則由 pycloudflared 取得。
+- 所有節點使用**同一個** tunnel 權杖，由 Cloudflare 在已連線的 connector 之間分配流量；節點未就緒時沒有 connector，就不會收到流量。
+- 從內建 tunnel 轉換：改用 `python -m app.supervisor` 啟動即可，權杖可留在 `.env` 或環境變數（supervisor 讀取後只交給 cloudflared，API 的內建 tunnel 由 `YABUS_SUPERVISED=1` 停用）。不要再另外用 uvicorn 啟動帶有權杖的 API，否則會多出一個不受監控的 connector。內建 tunnel 仍保留給單機部署；在 replica 上它會等到節點就緒才連線。
+
+### 遷移與回滾
+
+1. 先更新 primary（設定 `PRIMARY_INTERNAL_TOKEN`，其餘不變），確認 `/api/v1/service-status` 的 `static.generation` 有值（第一次發佈快照需要雜湊驗證，約與一次版本對帳同時間）。
+2. 為 primary 建立專用端點，再用 supervisor 啟動 replica，確認 `/health/ready` 為 200、`mode` 為 `normal` 後才讓它加入 tunnel（supervisor 會自動處理）。
+3. 回滾：停掉 replica（或移除其 connector），primary 移除叢集變數後重啟即回到單機模式。replica 從不寫入 `app.db`，沒有需要合併回來的使用者資料；`cluster/` 目錄可直接刪除。
+
+### 已知限制
+
+- 速率限制與即時資料快取是各節點各自的記憶體狀態：N 個節點時，單一用戶端可用的總額度約為 N 倍，TDX 即時請求量也約為 N 倍，請依 TDX 點數預算決定節點數。
+- primary 是單點：primary 停機期間無法登入、同步收藏、送出回饋或使用個人 MCP（公開功能不受影響）。
+- 既有行為未變更：primary 的每週靜態同步仍以改名方式替換 `bus.db`，且不會保留 primary 自己學到的 `source='eta'` 旅行時間（replica 會保留自己的）；MCP guard 的速率限制以連線 IP 計算。
+- replica 的 `/api/v1/admin/eta-observations` 需要 primary 可連線才能驗證管理員。
+
 ## YaBus 宣傳首頁
 
 FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣傳首頁。
@@ -285,7 +385,35 @@ FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣�
 | 變數 | 說明 | 預設值 |
 | --- | --- | --- |
 | `CORS_ORIGINS` | 逗號分隔的允許 CORS 來源。Flutter Web 本機開發請包含 `http://localhost:8080` 與 `http://127.0.0.1:8080` | *(空，停用 CORS)* |
-| `CLOUDFLARED_TUNNEL_TOKEN` | 設定後會在啟動時自動建立 Cloudflare Tunnel | *(未設定)* |
+| `CLOUDFLARED_TUNNEL_TOKEN` | 設定後會在啟動時自動建立 Cloudflare Tunnel（以 `python -m app.supervisor` 啟動時改由 supervisor 的 connector 使用，API 內建 tunnel 不啟動） | *(未設定)* |
+
+### 多伺服器（詳見「多伺服器部署」）
+
+| 變數 | 說明 | 預設值 |
+| --- | --- | --- |
+| `SERVER_ROLE` | `primary` 或 `replica` | `primary` |
+| `SERVER_NODE_ID` | 節點 ID（英數、`.`、`_`、`-`，最多 64 字元） | `1` |
+| `PRIMARY_SERVER_URL` | replica 連到 primary 的專用端點（不可為共用公開 hostname） | — |
+| `PRIMARY_INTERNAL_TOKEN` | 節點間共用的內部權杖（≥ 32 字元）；primary 設定後才開放內部 API 與快照 | — |
+| `REPLICA_SYNC_INTERVAL` | replica 檢查靜態資料的間隔秒數（最少 30） | `300` |
+| `CLUSTER_DATA_DIR` | 快照／generation／分析 spool 存放目錄 | `bus.db` 同目錄下的 `cluster/` |
+| `CLUSTER_PUBLIC_HOSTNAMES` | 額外的公開 hostname（逗號分隔），`PRIMARY_SERVER_URL` 不可使用 | *(空)* |
+| `PRIMARY_ALLOW_INSECURE_HTTP` | 允許對非私有位址使用 http | `false` |
+| `PRIMARY_REQUEST_TIMEOUT`／`PRIMARY_CONNECT_TIMEOUT` | 轉送逾時／連線逾時秒數 | `30`／`3` |
+| `PRIMARY_HEALTH_INTERVAL` | primary 探測間隔秒數 | `5` |
+| `PRIMARY_FAILURE_THRESHOLD`／`PRIMARY_RECOVERY_THRESHOLD` | 判定 primary 不可用／恢復所需的連續次數 | `2`／`2` |
+| `PRIMARY_FORWARD_MAX_BODY_BYTES` | 轉送請求 body 上限 | `2097152` |
+| `AUTH_INTROSPECTION_TIMEOUT` | 權杖驗證逾時秒數 | `2` |
+| `AUTH_INTROSPECTION_CACHE_TTL`／`AUTH_INTROSPECTION_NEGATIVE_TTL` | 權杖驗證結果快取秒數（有效／無效） | `60`／`30` |
+| `REPLICA_SYNC_RETRY_BASE`／`REPLICA_SYNC_RETRY_MAX` | 同步失敗重試退避的基礎／上限秒數 | `15`／`900` |
+| `REPLICA_SYNC_INTEGRITY_CHECK` | 下載後的完整性檢查：`full` 或 `quick` | `full` |
+| `REPLICA_ACTIVATION_GRACE` | 啟用新 generation 後補差量前的等待秒數 | `60` |
+| `REPLICA_ANALYTICS_SPOOL_MAX_ROWS`／`REPLICA_ANALYTICS_SHIP_INTERVAL` | 分析 spool 上限列數／送出間隔秒數 | `200000`／`30` |
+| `YABUS_SUPERVISOR_STATUS_FILE` | supervisor 狀態檔路徑（API 讀取後顯示於 service-status） | *(未設定)* |
+| `YABUS_SUPERVISED` | supervisor 對 API 子程序設為 `1`；值為 `1`／`true`／`yes`／`on` 時 API 一律不啟動內建 tunnel，不論權杖從何而來。通常不需手動設定 | *(未設定)* |
+| `API_HOST`／`API_PORT` | supervisor 預設 API 指令的位址與埠 | `127.0.0.1`／`8000` |
+| `SUPERVISOR_INTERVAL`／`SUPERVISOR_FAILURE_THRESHOLD`／`SUPERVISOR_RECOVERY_THRESHOLD`／`SUPERVISOR_HANG_TIMEOUT`／`SUPERVISOR_STARTUP_TIMEOUT` | supervisor 探測間隔、門檻與逾時 | `2`／`3`／`3`／`15`／`300` |
+| `CLOUDFLARED_PATH` | supervisor 使用的 cloudflared 執行檔 | 由 pycloudflared 取得 |
 
 ### 身份驗證（OAuth）
 
