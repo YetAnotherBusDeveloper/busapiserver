@@ -79,21 +79,24 @@ def _payload(row: sqlite3.Row, *, device_name: str | None = None) -> dict[str, A
 
 
 def _enqueue_status_event(connection: sqlite3.Connection, row: sqlite3.Row, status: str) -> bool:
-    if row["source_client"] != DISCORD_CLIENT_ID or not row["source_external_id"]:
+    """Relay a status change to the requester, only through the link the
+    request came in by and only while it is in force (an unlinked Discord
+    account hears nothing more; the phone side carries on)."""
+    if row["source_client"] != DISCORD_CLIENT_ID or row["source_link_id"] is None:
         return False
     payload = _payload(row)
     payload["status"] = status
-    enqueue_event(
+    event_id = enqueue_event(
         connection,
         client_id=DISCORD_CLIENT_ID,
-        external_user_id=row["source_external_id"],
+        link_id=int(row["source_link_id"]),
         account_id=int(row["account_id"]),
         kind="trip_request_status",
         payload=payload,
         ttl_seconds=_EVENT_TTL_SECONDS,
         dedupe_key=f"trip:{row['id']}:{status}",
     )
-    return True
+    return event_id is not None
 
 
 def create_trip_request(
@@ -133,7 +136,7 @@ def create_trip_request(
         "device_name": target["device_name"],
         "app_link": app_link,
     }
-    source_external_id = actor.external_user_id if actor.kind == "service" else None
+    source_link_id = actor.link.id if actor.kind == "service" and actor.link is not None else None
 
     with get_connection(settings.app_db_path) as connection:
         try:
@@ -183,7 +186,7 @@ def create_trip_request(
                 """
                 INSERT INTO trip_requests
                     (id, account_id, target_device_id, routeid, pathid, board_stopid, dest_stopid,
-                     details_json, status, source_client, source_external_id,
+                     details_json, status, source_client, source_link_id,
                      created_at, updated_at, expires_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
                 """,
@@ -197,7 +200,7 @@ def create_trip_request(
                     dest["stopid"],
                     dumps(details),
                     actor.client_id if actor.kind == "service" else "app",
-                    source_external_id,
+                    source_link_id,
                     now,
                     now,
                     now + ttl,

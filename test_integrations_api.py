@@ -19,7 +19,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.integrations import router as integrations_router
-from app.auth_service import OAuthIdentity, _upsert_login
+from app.auth_service import OAuthIdentity, _upsert_login, confirm_account_merge, link_oauth_identity
 from app.config import Settings
 from app.db import get_connection, init_app_db, init_db
 from app.integrations import push as push_module
@@ -118,7 +118,8 @@ class IntegrationApiTestBase(unittest.TestCase):
             headers["X-YABus-Discord-User"] = discord_user
         return headers
 
-    def link_alice(self) -> None:
+    def link_alice(self, login=None) -> None:
+        """Link ALICE_DISCORD, approved by ``login`` (Alice's account by default)."""
         code = self.client.post(
             "/api/v1/integrations/discord/link-requests",
             headers=self.bot(),
@@ -126,7 +127,7 @@ class IntegrationApiTestBase(unittest.TestCase):
         ).json()["code"]
         response = self.client.post(
             "/api/v1/account/integrations/link-requests/approve",
-            headers=self.device(self.alice),
+            headers=self.device(login or self.alice),
             json={"code": code},
         )
         self.assertEqual(response.status_code, 200, response.text)
@@ -717,6 +718,345 @@ class EventOutboxTests(IntegrationApiTestBase):
             connection.execute("UPDATE integration_events SET lease_until = 0")
             connection.commit()
         self.assertEqual(self.client.get("/api/v1/integrations/discord/events", headers=self.bot()).json()["events"], [])
+
+
+class RevocationTests(IntegrationApiTestBase):
+    """Unlinking stops everything the bot would send to that Discord account:
+    DMs already queued, future reminder DMs and trip status relays, also across
+    a later re-link or an account merge, while app push keeps working."""
+
+    MONDAY_0800 = ReminderTests.at("2026-12-07T08:00:00")
+    DAY = 86400
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.link_alice()
+        self.register_alice_push()
+
+    def link_id(self, login=None) -> str:
+        links = self.client.get(
+            "/api/v1/account/integrations/links", headers=self.device(login or self.alice)
+        ).json()["links"]
+        self.assertEqual(len(links), 1, links)
+        return links[0]["link_id"]
+
+    def unlink(self, via: str) -> None:
+        if via == "bot":
+            response = self.client.post(
+                "/api/v1/integrations/discord/unlink", headers=self.bot(), json={"discord_user_id": ALICE_DISCORD}
+            )
+            self.assertTrue(response.json()["revoked"], response.text)
+        else:
+            response = self.client.delete(
+                f"/api/v1/account/integrations/links/{self.link_id()}", headers=self.device(self.alice)
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+    def create_reminder(self, channels: list[str], headers=None) -> str:
+        response = self.client.post(
+            "/api/v1/account/reminders",
+            headers=headers or self.bot(ALICE_DISCORD),
+            json={
+                "routeid": "TPE307",
+                "pathid": 0,
+                "stopid": "1002",
+                "threshold_minutes": 5,
+                "schedule": {"weekdays": [1, 2, 3, 4, 5], "start": "07:30", "end": "08:30"},
+                "channels": channels,
+            },
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()["reminder_id"]
+
+    def create_trip(self) -> str:
+        response = self.client.post(
+            "/api/v1/account/trip-requests",
+            headers=self.bot(ALICE_DISCORD),
+            json={
+                "device_id": str(self.alice.device_id),
+                "routeid": "TPE307",
+                "pathid": 0,
+                "board_stopid": "1001",
+                "dest_stopid": "1003",
+            },
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()["request_id"]
+
+    def report(self, request_id: str, status: str) -> dict:
+        response = self.client.post(
+            f"/api/v1/account/trip-requests/{request_id}/status",
+            headers=self.device(self.alice),
+            json={"status": status},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def fire(self, now: int | None = None) -> int:
+        now = self.MONDAY_0800 if now is None else now
+        return evaluate_reminders(self.settings, lambda routeid: ReminderTests.snapshot(now, 60), now=now).fired
+
+    def lease(self) -> list[dict]:
+        return lease_events(self.settings, client_id="discord-bot")
+
+    def reminder(self, reminder_id: str) -> dict:
+        listed = self.client.get("/api/v1/account/reminders", headers=self.device(self.alice)).json()["reminders"]
+        return next(item for item in listed if item["reminder_id"] == reminder_id)
+
+    def app_pushes(self) -> list[dict]:
+        return [message for message in self.sent_messages if message["data"]["type"] == "arrival_reminder"]
+
+    def event_rows(self) -> list:
+        with get_connection(self.settings.app_db_path) as connection:
+            return connection.execute("SELECT * FROM integration_events ORDER BY id").fetchall()
+
+    def test_unlink_before_firing_sends_nothing_to_discord_but_app_push_continues(self) -> None:
+        reminder_id = self.create_reminder(["discord", "app"])
+        self.unlink("bot")
+        reminder = self.reminder(reminder_id)
+        self.assertEqual((reminder["channels"], reminder["enabled"]), (["app"], True))
+
+        self.assertEqual(self.fire(), 1)
+        self.assertEqual(self.lease(), [])
+        self.assertEqual(self.event_rows(), [], "nothing may even be queued for the unlinked account")
+        self.assertEqual(len(self.app_pushes()), 1)
+
+    def test_unlink_after_firing_drops_the_queued_dm_before_the_bot_leases_it(self) -> None:
+        reminder_id = self.create_reminder(["discord"])
+        self.assertEqual(self.fire(), 1)
+        self.unlink("web")
+
+        self.assertEqual(self.lease(), [])
+        [event] = self.event_rows()
+        self.assertIsNotNone(event["failed_at"])
+        self.assertEqual(event["last_error"], "link_revoked")
+        reminder = self.reminder(reminder_id)
+        self.assertEqual(
+            (reminder["enabled"], reminder["channels"], reminder["last_delivery_error"]),
+            (False, ["discord"], "discord: link_revoked"),
+        )
+        # A Discord-only reminder stays off: nothing on the next day either.
+        self.assertEqual(self.fire(self.MONDAY_0800 + self.DAY), 0)
+        self.assertEqual(self.lease(), [])
+
+    def test_relinking_does_not_resurrect_old_events_or_channels(self) -> None:
+        reminder_id = self.create_reminder(["discord", "app"])
+        request_id = self.create_trip()
+        # Queued for Discord, not leased yet: the trip's "delivered" status and the reminder DM.
+        self.client.get("/api/v1/account/trip-requests/pending", headers=self.device(self.alice))
+        self.assertEqual(self.fire(), 1)
+        self.assertEqual(len(self.event_rows()), 2)
+        old_link_id = self.link_id()
+
+        self.unlink("bot")
+        self.link_alice()
+        self.assertNotEqual(self.link_id(), old_link_id)
+        self.assertEqual(self.lease(), [])
+        self.assertEqual(self.reminder(reminder_id)["channels"], ["app"])
+
+        # The phone side of the trip carries on; its status is not relayed under the new link.
+        self.assertEqual(self.report(request_id, "started")["status"], "started")
+        self.assertEqual(self.lease(), [])
+
+        # The old reminder now reaches the app only.
+        pushes = len(self.app_pushes())
+        self.assertEqual(self.fire(self.MONDAY_0800 + self.DAY), 1)
+        self.assertEqual(self.lease(), [])
+        self.assertEqual(len(self.app_pushes()), pushes + 1)
+
+        # What is set up under the new link is delivered normally.
+        new_id = self.create_reminder(["discord"])
+        self.assertEqual(self.fire(self.MONDAY_0800 + 2 * self.DAY), 2)
+        self.assertEqual(
+            [(event["kind"], event["payload"]["reminder_id"], event["discord_user_id"]) for event in self.lease()],
+            [("arrival_reminder", new_id, ALICE_DISCORD)],
+        )
+
+    def test_unlink_during_evaluation_is_honoured(self) -> None:
+        discord_only = self.create_reminder(["discord"])
+        both = self.create_reminder(["discord", "app"])
+
+        def provider(routeid):
+            # The user unlinks while the engine is fetching realtime data.
+            self.unlink("bot")
+            return ReminderTests.snapshot(self.MONDAY_0800, 60)
+
+        result = evaluate_reminders(self.settings, provider, now=self.MONDAY_0800)
+        self.assertEqual(result.fired, 1, "the reminder switched off by the unlink must not fire")
+        self.assertEqual(self.lease(), [])
+        self.assertEqual(len(self.app_pushes()), 1)
+        self.assertEqual(
+            (self.reminder(discord_only)["enabled"], self.reminder(discord_only)["last_status"]), (False, None)
+        )
+        self.assertEqual(
+            (self.reminder(both)["enabled"], self.reminder(both)["channels"]), (True, ["app"])
+        )
+
+    def test_trip_status_is_not_relayed_after_unlink(self) -> None:
+        request_id = self.create_trip()
+        self.unlink("web")
+        pending = self.client.get("/api/v1/account/trip-requests/pending", headers=self.device(self.alice)).json()
+        self.assertEqual([item["status"] for item in pending["requests"]], ["delivered"])
+        self.assertEqual(self.report(request_id, "started")["status"], "started")
+        self.assertEqual(self.lease(), [])
+        self.assertEqual(self.event_rows(), [])
+
+    def test_an_event_leased_when_the_link_is_revoked_is_not_retried(self) -> None:
+        reminder_id = self.create_reminder(["discord"])
+        self.assertEqual(self.fire(), 1)
+        [event] = self.lease()
+        self.unlink("bot")
+        # The bot's delivery fails after the revocation: it is not scheduled again.
+        counts = ack_events(
+            self.settings,
+            client_id="discord-bot",
+            delivered=[],
+            failed=[{"id": event["id"], "error": "timeout", "permanent": False}],
+        )
+        self.assertEqual(counts, {"delivered": 0, "failed": 0, "retrying": 0})
+        with get_connection(self.settings.app_db_path) as connection:
+            connection.execute("UPDATE integration_events SET lease_until = 0")
+            connection.commit()
+        self.assertEqual(self.lease(), [])
+        self.assertEqual(self.reminder(reminder_id)["last_delivery_error"], "discord: link_revoked")
+
+    def assert_lease_drops_queued_dm_after(self, statement: str) -> None:
+        # Even if a path changes the link without the revocation cleanup, the
+        # lease does not hand out an event whose link is no longer in force.
+        self.create_reminder(["discord"])
+        self.assertEqual(self.fire(), 1)
+        with get_connection(self.settings.app_db_path) as connection:
+            connection.execute(statement)
+            connection.commit()
+        self.assertEqual(self.lease(), [])
+        [event] = self.event_rows()
+        self.assertEqual(event["last_error"], "link_inactive")
+
+    def test_lease_rechecks_a_link_revoked_without_cleanup(self) -> None:
+        self.assert_lease_drops_queued_dm_after("UPDATE integration_links SET revoked_at = 1")
+
+    def test_lease_rechecks_that_the_account_still_owns_the_identity(self) -> None:
+        self.assert_lease_drops_queued_dm_after("DELETE FROM account_oauth_identities WHERE provider = 'discord'")
+
+    def test_account_merge_drops_queued_events_and_relinking_does_not_resurrect_them(self) -> None:
+        self.create_reminder(["discord"])
+        self.assertEqual(self.fire(), 1)
+        # Carol's account takes over Alice's Discord identity; Alice's account is merged away.
+        carol = self._login("google", "carol-google", "carol-phone")
+        pending = link_oauth_identity(
+            self.settings,
+            target_account_id=carol.account_id,
+            identity=OAuthIdentity(
+                provider="discord", provider_user_id=ALICE_DISCORD, email=None, display_name="alice", avatar_url=None
+            ),
+            redirect_uri=self.settings.auth_public_base_url + "/account",
+        )
+        self.assertEqual(pending.status, "merge_required")
+        confirm_account_merge(self.settings, target_account_id=carol.account_id, merge_token=pending.merge_token)
+        self.assertEqual(self.lease(), [])
+        self.assertEqual(
+            self.client.get("/api/v1/account/integrations/status", headers=self.bot(ALICE_DISCORD)).json()["code"],
+            "not_linked",
+        )
+
+        # The surviving account links the bot itself: a new link; the old DM stays dropped.
+        self.link_alice(carol)
+        self.link_id(carol)
+        self.assertEqual(
+            self.client.get("/api/v1/account/integrations/status", headers=self.bot(ALICE_DISCORD)).status_code, 200
+        )
+        self.assertEqual(self.lease(), [])
+        [event] = self.event_rows()
+        self.assertIsNotNone(event["failed_at"])
+
+    def test_approving_again_while_linked_keeps_the_link_and_its_reminders(self) -> None:
+        reminder_id = self.create_reminder(["discord"])
+        link_id = self.link_id()
+        self.link_alice()
+        self.assertEqual(self.link_id(), link_id)
+        self.assertEqual(self.reminder(reminder_id)["channels"], ["discord"])
+        self.assertEqual(self.fire(), 1)
+        self.assertEqual(len(self.lease()), 1)
+
+    def test_turning_a_discord_only_reminder_back_on_needs_a_link_in_force(self) -> None:
+        reminder_id = self.create_reminder(["discord"])
+        self.unlink("bot")
+        response = self.client.patch(
+            f"/api/v1/account/reminders/{reminder_id}", headers=self.device(self.alice), json={"enabled": True}
+        )
+        self.assertEqual((response.status_code, response.json()["code"]), (422, "discord_not_linked"))
+        self.assertFalse(self.reminder(reminder_id)["enabled"])
+
+        self.link_alice()
+        response = self.client.patch(
+            f"/api/v1/account/reminders/{reminder_id}", headers=self.bot(ALICE_DISCORD), json={"enabled": True}
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual((response.json()["enabled"], response.json()["last_delivery_error"]), (True, None))
+        self.assertEqual(self.fire(), 1)
+        [event] = self.lease()
+        self.assertEqual((event["discord_user_id"], event["payload"]["reminder_id"]), (ALICE_DISCORD, reminder_id))
+
+    def test_reminder_created_from_the_app_follows_the_accounts_link(self) -> None:
+        reminder_id = self.create_reminder(["discord", "app"], headers=self.device(self.alice))
+        self.unlink("web")
+        self.assertEqual(self.reminder(reminder_id)["channels"], ["app"])
+        self.assertEqual(self.fire(), 1)
+        self.assertEqual(self.lease(), [])
+        self.assertEqual(len(self.app_pushes()), 1)
+
+
+class IntegrationSchemaMigrationTests(unittest.TestCase):
+    # The three tables as an earlier build of the integration branch created them.
+    EARLIER_TABLES = """
+    CREATE TABLE trip_requests (
+        id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, target_device_id INTEGER NOT NULL,
+        routeid TEXT NOT NULL, pathid INTEGER NOT NULL, board_stopid TEXT NOT NULL,
+        dest_stopid TEXT NOT NULL, details_json TEXT NOT NULL, status TEXT NOT NULL,
+        status_reason TEXT, source_client TEXT, source_external_id TEXT, push_status TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE arrival_reminders (
+        id TEXT PRIMARY KEY, account_id INTEGER NOT NULL, routeid TEXT NOT NULL,
+        pathid INTEGER NOT NULL, stopid TEXT NOT NULL, details_json TEXT NOT NULL,
+        threshold_minutes INTEGER NOT NULL, weekdays TEXT, window_start_minute INTEGER,
+        window_end_minute INTEGER, once_until INTEGER, channels TEXT NOT NULL,
+        discord_user_id TEXT, enabled INTEGER NOT NULL DEFAULT 1, source_client TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_fired_at INTEGER,
+        last_occurrence TEXT, last_status TEXT, last_status_at INTEGER, last_delivery_error TEXT
+    );
+    CREATE TABLE integration_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, client_id TEXT NOT NULL,
+        external_user_id TEXT NOT NULL, account_id INTEGER, kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL, dedupe_key TEXT UNIQUE, created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, lease_until INTEGER,
+        delivered_at INTEGER, failed_at INTEGER, last_error TEXT
+    );
+    INSERT INTO integration_events
+        (client_id, external_user_id, account_id, kind, payload_json, created_at, expires_at)
+    VALUES ('discord-bot', '111111111111111111', 1, 'arrival_reminder', '{}', 1, 4102444800);
+    """
+
+    def test_link_columns_are_added_idempotently_and_unbound_rows_never_go_out(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app.db"
+            with get_connection(path) as connection:
+                connection.executescript(self.EARLIER_TABLES)
+                connection.commit()
+            init_app_db(path)
+            init_app_db(path)
+            with get_connection(path) as connection:
+                for table, column in (
+                    ("integration_events", "link_id"),
+                    ("arrival_reminders", "discord_link_id"),
+                    ("trip_requests", "source_link_id"),
+                ):
+                    columns = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+                    self.assertIn(column, columns, table)
+                indexes = {row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+                self.assertTrue({"idx_integration_events_link", "idx_arrival_reminders_discord_link"} <= indexes)
+            # An event queued by the earlier build has no link: it is dropped, not delivered.
+            self.assertEqual(lease_events(SimpleNamespace(app_db_path=path), client_id="discord-bot"), [])
 
 
 class AppLinkTests(unittest.TestCase):

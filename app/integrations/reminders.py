@@ -18,6 +18,9 @@ Rules
   reminder; it shows up as the reminder's status instead (``no_realtime``).
 * If delivery to Discord fails permanently (DMs closed, no mutual server) the
   reminder records it (``last_delivery_error``) so the user can see why.
+* The Discord channel is bound to the integration link it was set up with
+  (``discord_link_id``). Revoking that link removes the channel (see
+  :func:`app.integrations.links.release_links`); app push keeps working.
 """
 
 from __future__ import annotations
@@ -35,7 +38,14 @@ from app.logging_utils import get_logger
 from .actors import AccountActor
 from .common import IntegrationError, dumps, loads_object, new_public_id, now_seconds
 from .events import enqueue_event, notify_new_events
-from .links import DISCORD_CLIENT_ID, discord_user_for_account
+from .links import (
+    DISCORD_CLIENT_ID,
+    SCOPE_REMINDERS_WRITE,
+    IntegrationLink,
+    active_discord_link,
+    authorized_link,
+    detach_discord_reminders,
+)
 from .push import device_push_entries, send_to_devices
 from .transit import app_route_path, describe_stops
 
@@ -169,17 +179,32 @@ def _reminder_payload(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _resolve_discord_target(settings: Settings, actor: AccountActor, channels: tuple[str, ...]) -> str | None:
+def _split_channels(raw: str | None) -> list[str]:
+    return [channel for channel in (raw or "").split(",") if channel]
+
+
+def _resolve_discord_link(
+    connection: sqlite3.Connection, actor: AccountActor, channels: tuple[str, ...] | list[str]
+) -> IntegrationLink | None:
+    """The link a Discord channel is bound to, checked inside the write
+    transaction so a concurrent revocation cannot slip in between."""
     if "discord" not in channels:
         return None
-    if actor.kind == "service" and actor.client_id == DISCORD_CLIENT_ID:
-        return actor.external_user_id
-    target = discord_user_for_account(settings, account_id=actor.account_id)
-    if target is None:
+    if actor.kind == "service" and actor.client_id == DISCORD_CLIENT_ID and actor.link is not None:
+        link = authorized_link(
+            connection,
+            link_id=actor.link.id,
+            client_id=DISCORD_CLIENT_ID,
+            account_id=actor.account_id,
+            scope=SCOPE_REMINDERS_WRITE,
+        )
+    else:
+        link = active_discord_link(connection, account_id=actor.account_id, scope=SCOPE_REMINDERS_WRITE)
+    if link is None:
         raise IntegrationError(
             422, "discord_not_linked", "Link the YABus Discord bot (/link) to receive reminders on Discord."
         )
-    return target
+    return link
 
 
 def create_reminder(settings: Settings, *, actor: AccountActor, body: dict[str, Any]) -> dict[str, Any]:
@@ -196,7 +221,6 @@ def create_reminder(settings: Settings, *, actor: AccountActor, body: dict[str, 
     channels = _normalize_channels(body.get("channels"))
     described = describe_stops(settings, routeid=f"{body.get('routeid') or ''}", pathid=pathid, stopids=[stopid])
     stop = described["stops"][0]
-    discord_user_id = _resolve_discord_target(settings, actor, channels)
     warnings = []
     if "app" in channels and not device_push_entries(settings, account_id=actor.account_id):
         warnings.append("no_push_device")
@@ -220,12 +244,13 @@ def create_reminder(settings: Settings, *, actor: AccountActor, body: dict[str, 
                     "reminder_limit",
                     f"You already have {MAX_REMINDERS_PER_ACCOUNT} reminders; delete one first.",
                 )
+            discord_link = _resolve_discord_link(connection, actor, channels)
             connection.execute(
                 """
                 INSERT INTO arrival_reminders
                     (id, account_id, routeid, pathid, stopid, details_json, threshold_minutes,
                      weekdays, window_start_minute, window_end_minute, once_until, channels,
-                     discord_user_id, enabled, source_client, created_at, updated_at)
+                     discord_link_id, enabled, source_client, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
                 """,
                 (
@@ -241,7 +266,7 @@ def create_reminder(settings: Settings, *, actor: AccountActor, body: dict[str, 
                     schedule.window_end,
                     schedule.once_until,
                     ",".join(channels),
-                    discord_user_id,
+                    discord_link.id if discord_link is not None else None,
                     actor.client_id if actor.kind == "service" else "app",
                     now,
                     now,
@@ -286,10 +311,10 @@ def update_reminder(
         updates["enabled"] = 1 if body["enabled"] else 0
     if "threshold_minutes" in body:
         updates["threshold_minutes"] = _normalize_threshold(body["threshold_minutes"])
+    new_channels: tuple[str, ...] | None = None
     if "channels" in body:
-        channels = _normalize_channels(body["channels"])
-        updates["channels"] = ",".join(channels)
-        updates["discord_user_id"] = _resolve_discord_target(settings, actor, channels)
+        new_channels = _normalize_channels(body["channels"])
+        updates["channels"] = ",".join(new_channels)
     if "schedule" in body:
         schedule = parse_schedule(body["schedule"], now=now)
         updates.update(
@@ -305,13 +330,34 @@ def update_reminder(
         updates["last_delivery_error"] = None
     updates["updated_at"] = now
     with get_connection(settings.app_db_path) as connection:
-        _load_own(connection, account_id=actor.account_id, reminder_id=reminder_id)
-        assignments = ", ".join(f"{column} = ?" for column in updates)
-        connection.execute(
-            f"UPDATE arrival_reminders SET {assignments} WHERE id = ? AND account_id = ?",
-            (*updates.values(), reminder_id, actor.account_id),
-        )
-        connection.commit()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            current = _load_own(connection, account_id=actor.account_id, reminder_id=reminder_id)
+            if new_channels is not None:
+                link = _resolve_discord_link(connection, actor, new_channels)
+                updates["discord_link_id"] = link.id if link is not None else None
+            elif updates.get("enabled") == 1 and "discord" in _split_channels(current["channels"]):
+                # Turning a reminder back on re-checks its Discord channel: one
+                # whose link was revoked is bound to the link in force now, or
+                # refused -- it is never left pointing at the old one.
+                if authorized_link(
+                    connection,
+                    link_id=current["discord_link_id"],
+                    client_id=DISCORD_CLIENT_ID,
+                    account_id=actor.account_id,
+                    scope=SCOPE_REMINDERS_WRITE,
+                ) is None:
+                    link = _resolve_discord_link(connection, actor, _split_channels(current["channels"]))
+                    updates["discord_link_id"] = link.id if link is not None else None
+            assignments = ", ".join(f"{column} = ?" for column in updates)
+            connection.execute(
+                f"UPDATE arrival_reminders SET {assignments} WHERE id = ? AND account_id = ?",
+                (*updates.values(), reminder_id, actor.account_id),
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
         row = _load_own(connection, account_id=actor.account_id, reminder_id=reminder_id)
     return _reminder_payload(row)
 
@@ -398,6 +444,51 @@ def _occurrence(row: sqlite3.Row, local_now: datetime, now: int) -> str | None:
     return local_now.date().isoformat()
 
 
+def _queue_discord(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    kind: str,
+    payload: dict[str, Any],
+    dedupe_key: str,
+    now: int,
+) -> bool:
+    """Queue the Discord DM for a reminder, inside the evaluation transaction.
+
+    Reads the reminder's channel binding again here: ``row`` was loaded before
+    the realtime fetch and a revocation may have happened since. A binding
+    that is no longer in force (link revoked, account merged away, identity
+    gone) queues nothing and removes the reminder's Discord channel.
+    """
+    current = connection.execute(
+        "SELECT channels, discord_link_id FROM arrival_reminders WHERE id = ?", (row["id"],)
+    ).fetchone()
+    if current is None or "discord" not in _split_channels(current["channels"]):
+        return False
+    account_id = int(row["account_id"])
+    link = authorized_link(
+        connection,
+        link_id=current["discord_link_id"],
+        client_id=DISCORD_CLIENT_ID,
+        account_id=account_id,
+        scope=SCOPE_REMINDERS_WRITE,
+    )
+    if link is None:
+        detach_discord_reminders(connection, [row["id"]], now=now)
+        return False
+    event_id = enqueue_event(
+        connection,
+        client_id=DISCORD_CLIENT_ID,
+        link_id=link.id,
+        account_id=account_id,
+        kind=kind,
+        payload=payload,
+        ttl_seconds=_EVENT_TTL_SECONDS,
+        dedupe_key=dedupe_key,
+    )
+    return event_id is not None
+
+
 @dataclass
 class EvaluationResult:
     evaluated: int = 0
@@ -451,6 +542,7 @@ def evaluate_reminders(
             status_updates.append((row["id"], status))
 
     notify = False
+    fired_rows: list[tuple[sqlite3.Row, StopEstimate]] = []
     with get_connection(settings.app_db_path) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -460,7 +552,7 @@ def evaluate_reminders(
                     (status, now, reminder_id),
                 )
             for row in expired:
-                connection.execute(
+                cursor = connection.execute(
                     """
                     UPDATE arrival_reminders
                     SET enabled = 0, last_status = 'expired', last_status_at = ?, updated_at = ?
@@ -469,45 +561,41 @@ def evaluate_reminders(
                     (now, now, row["id"]),
                 )
                 result.expired += 1
-                if row["last_occurrence"] != "once" and row["discord_user_id"] and "discord" in (row["channels"] or ""):
-                    enqueue_event(
+                if cursor.rowcount and row["last_occurrence"] != "once":
+                    notify = _queue_discord(
                         connection,
-                        client_id=DISCORD_CLIENT_ID,
-                        external_user_id=row["discord_user_id"],
-                        account_id=int(row["account_id"]),
+                        row,
                         kind="arrival_reminder_expired",
                         payload=_reminder_payload(row),
-                        ttl_seconds=_EVENT_TTL_SECONDS,
                         dedupe_key=f"reminder:{row['id']}:expired",
-                    )
-                    notify = True
+                        now=now,
+                    ) or notify
             for row, key, estimate in fires:
+                # enabled = 1: a reminder switched off meanwhile (by its owner,
+                # or by revoking its only channel's link) does not fire.
                 cursor = connection.execute(
                     """
                     UPDATE arrival_reminders
                     SET last_occurrence = ?, last_fired_at = ?, last_status = 'fired',
                         last_status_at = ?, enabled = CASE WHEN once_until IS NULL THEN 1 ELSE 0 END
-                    WHERE id = ? AND (last_occurrence IS NULL OR last_occurrence != ?)
+                    WHERE id = ? AND enabled = 1 AND (last_occurrence IS NULL OR last_occurrence != ?)
                     """,
                     (key, now, now, row["id"], key),
                 )
                 if cursor.rowcount == 0:
-                    continue  # another evaluator got there first
+                    continue  # another evaluator got there first, or it was switched off
                 result.fired += 1
-                if row["discord_user_id"] and "discord" in (row["channels"] or ""):
-                    payload = _reminder_payload(row)
-                    payload.update(eta_seconds=estimate.seconds, occurrence=key, fired_at=now)
-                    enqueue_event(
-                        connection,
-                        client_id=DISCORD_CLIENT_ID,
-                        external_user_id=row["discord_user_id"],
-                        account_id=int(row["account_id"]),
-                        kind="arrival_reminder",
-                        payload=payload,
-                        ttl_seconds=_EVENT_TTL_SECONDS,
-                        dedupe_key=f"reminder:{row['id']}:{key}",
-                    )
-                    notify = True
+                payload = _reminder_payload(row)
+                payload.update(eta_seconds=estimate.seconds, occurrence=key, fired_at=now)
+                notify = _queue_discord(
+                    connection,
+                    row,
+                    kind="arrival_reminder",
+                    payload=payload,
+                    dedupe_key=f"reminder:{row['id']}:{key}",
+                    now=now,
+                ) or notify
+                fired_rows.append((row, estimate))
             connection.commit()
         except Exception:
             connection.rollback()
@@ -515,8 +603,8 @@ def evaluate_reminders(
     if notify:
         notify_new_events()
 
-    for row, key, estimate in fires:
-        if "app" not in (row["channels"] or ""):
+    for row, estimate in fired_rows:
+        if "app" not in _split_channels(row["channels"]):
             continue
         details = loads_object(row["details_json"])
         minutes = max(0, round((estimate.seconds or 0) / 60))

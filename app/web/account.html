@@ -738,7 +738,7 @@
     }
 
     async function revokeIntegrationLink(linkId) {
-      if (!confirm("確定要取消這個 Discord Bot 連結嗎？已建立的提醒會停止送到 Discord。")) {
+      if (!confirm("確定要取消這個 Discord Bot 連結嗎？提醒與乘車追蹤狀態會停止送到 Discord，尚未送出的 Discord 通知也會取消；只送 Discord 的提醒會停用，App 推播不受影響。之後重新連結也不會恢復這些通知。")) {
         return;
       }
       setBusy(true);
@@ -999,8 +999,8 @@
         approvalRoot.innerHTML = `
           <div class="notice-banner tone-info" style="display: block; margin-bottom: 16px;">
             <strong style="display: block; margin-bottom: 8px;">YABus Discord Bot 想要連結 ${who}</strong>
-            ${preview.linked_elsewhere ? '<p style="margin-bottom: 8px;">這個 Discord 帳號目前連結到另一個 YABus 帳號，允許後會改成連到這個帳號。</p>' : ""}
-            ${preview.already_linked_here ? '<p style="margin-bottom: 8px;">這個 Discord 帳號已經連結到這個帳號，允許會重新建立連結。</p>' : ""}
+            ${preview.linked_elsewhere ? '<p style="margin-bottom: 8px;">這個 Discord 帳號目前連結到另一個 YABus 帳號，允許後會改成連到這個帳號；原帳號送往 Discord 的提醒與尚未送出的通知會停止。</p>' : ""}
+            ${preview.already_linked_here ? '<p style="margin-bottom: 8px;">這個 Discord 帳號已經連結到這個帳號，允許後會沿用現有連結，提醒設定不變。</p>' : ""}
             <p style="margin-bottom: 4px;">允許後，Bot 可以：</p>
             <ul style="margin: 0 0 12px 20px; padding: 0;">
               ${(preview.scopes || []).map((scope) => `<li>${escapeHtml(scope.description)}</li>`).join("")}
