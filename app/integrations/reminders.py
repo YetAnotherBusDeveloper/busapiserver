@@ -368,8 +368,15 @@ def estimate_for_stop(snapshot: dict[str, Any] | None, *, pathid: int, stopid: s
         except (TypeError, ValueError):
             continue
     if candidates:
-        # Estimates count down from when they were observed.
-        return StopEstimate("eta", seconds=max(0, min(candidates) - age))
+        # The realtime service already adjusts ETAs to ``eta_reference_at``
+        # (when the snapshot was built); ``updated_at`` is the upstream source
+        # time and only decides freshness. Count down from the reference.
+        reference = bucket.get("eta_reference_at") or snapshot.get("eta_reference_at") or updated_at
+        try:
+            elapsed = max(0, now - int(reference))
+        except (TypeError, ValueError):
+            elapsed = age
+        return StopEstimate("eta", seconds=max(0, min(candidates) - elapsed))
     message = f"{bucket.get('message') or ''}".strip()
     if message:
         return StopEstimate("message", message=message)

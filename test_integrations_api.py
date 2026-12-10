@@ -474,7 +474,14 @@ class ReminderTests(IntegrationApiTestBase):
                 {
                     "pathid": 0,
                     "stops": [
-                        {"stopid": "1002", "eta": eta, "message": message, "updated_at": now - age, "etas": []}
+                        {
+                            "stopid": "1002",
+                            "eta": eta,
+                            "message": message,
+                            "updated_at": now - age,
+                            "eta_reference_at": now,
+                            "etas": [],
+                        }
                     ],
                 }
             ],
@@ -572,7 +579,8 @@ class ReminderTests(IntegrationApiTestBase):
         status = self.client.get("/api/v1/account/reminders", headers=self.bot(ALICE_DISCORD)).json()["reminders"][0]
         self.assertEqual(status["last_status"], "no_realtime")
 
-        # 4 minutes away (observed 30 s ago as 270 s): fires, once.
+        # 4.5 minutes away (source data 30 s old, ETA already adjusted to the
+        # snapshot's eta_reference_at = now): fires, once.
         result = evaluate_reminders(
             self.settings, provider_for(self.snapshot(monday_0800, 270, age=30)), now=monday_0800
         )
@@ -585,7 +593,7 @@ class ReminderTests(IntegrationApiTestBase):
         events = lease_events(self.settings, client_id="discord-bot")
         self.assertEqual([event["kind"] for event in events], ["arrival_reminder"])
         self.assertEqual(events[0]["payload"]["reminder_id"], reminder_id)
-        self.assertEqual(events[0]["payload"]["eta_seconds"], 240)
+        self.assertEqual(events[0]["payload"]["eta_seconds"], 270)
         app_pushes = [m for m in self.sent_messages if m["data"]["type"] == "arrival_reminder"]
         self.assertEqual(len(app_pushes), 1)
         self.assertIn("307", app_pushes[0]["notification"]["title"])
@@ -639,19 +647,32 @@ class ReminderTests(IntegrationApiTestBase):
         self.assertIn("50278", reminder["last_delivery_error"])
 
     def test_estimate_prefers_soonest_vehicle_and_counts_down(self) -> None:
+        # Shape of RealtimeService snapshots: ETAs are already adjusted to
+        # eta_reference_at (snapshot build time); updated_at is the upstream
+        # source time and only decides freshness.
         snapshot = {
+            "eta_reference_at": 1030,
             "paths": [
                 {
                     "pathid": 0,
                     "stops": [
-                        {"stopid": "1002", "eta": 600, "updated_at": 1000, "etas": [{"eta": 300}, {"eta": None}]}
+                        {
+                            "stopid": "1002",
+                            "eta": 600,
+                            "updated_at": 1000,
+                            "eta_reference_at": 1030,
+                            "etas": [{"eta": 300}, {"eta": None}],
+                        }
                     ],
                 }
-            ]
+            ],
         }
         estimate = estimate_for_stop(snapshot, pathid=0, stopid="1002", now=1060)
-        self.assertEqual((estimate.status, estimate.seconds), ("eta", 240))
+        # Counts down only from the reference (30 s), not from the source time.
+        self.assertEqual((estimate.status, estimate.seconds), ("eta", 270))
         self.assertEqual(estimate_for_stop(snapshot, pathid=1, stopid="1002", now=1060).status, "no_realtime")
+        # Observations older than the freshness window are ignored.
+        self.assertEqual(estimate_for_stop(snapshot, pathid=0, stopid="1002", now=1000 + 181).status, "no_realtime")
 
 
 class EventOutboxTests(IntegrationApiTestBase):

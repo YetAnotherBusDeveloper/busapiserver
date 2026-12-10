@@ -24,6 +24,11 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 - `/mcp` 支援 OAuth 2.1／PKCE，讓 ChatGPT、Claude 與 Gemini Connected Apps 讀取使用者已同步的收藏。
 - 網頁帳號頁可管理與撤銷 AI 授權。部署、平台接入與測試見 [MCP.md](MCP.md)。
 
+### Discord Bot 整合
+
+- 讓 [YABus Discord Bot](https://github.com/YetAnotherBusDeveloper/yabus-discord-bot) 以服務權杖＋使用者在網頁核准的連結，代表 Discord 使用者讀取雲端收藏、建立到站提醒，以及請使用者自己的手機開始乘車追蹤（手機上點通知確認）。
+- 到站提醒由 primary 的背景工作判斷，可送到 Discord、App 或兩者；帳戶頁可核准與取消 Bot 連結。設定、安全模型與 API 見 [DISCORD_BOT.md](DISCORD_BOT.md)。
+
 ### 多模式交通資料
 
 - 公車即時到站、車輛位置、路線站序、路線線型、班表與假日資訊
@@ -454,6 +459,16 @@ FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣�
 | `ACCOUNT_SYNC_MAX_FAVORITES` | 單一帳號最多可同步的收藏數量 | `25` |
 | `ACCOUNT_SYNC_MAX_GROUP_NAME_LENGTH` | 收藏群組名稱最大長度 | `120` |
 | `ACCOUNT_SYNC_MAX_JSON_DEPTH` | 同步 payload 允許的最大 JSON 巢狀深度 | `16` |
+
+### Discord Bot 整合（詳見 [DISCORD_BOT.md](DISCORD_BOT.md)）
+
+| 變數 | 說明 | 預設值 |
+| --- | --- | --- |
+| `DISCORD_BOT_SERVICE_TOKEN_SHA256` | Bot 服務權杖的 SHA-256 hex，逗號分隔（可輪替）；未設定時停用 Bot 端點 | *(空)* |
+| `INTEGRATION_LINK_TTL_SECONDS` | Bot 連結代碼有效秒數 | `600` |
+| `TRIP_REQUEST_TTL_SECONDS` | 遠端乘車追蹤要求的預設有效秒數 | `600` |
+| `REMINDER_ENGINE_ENABLED` | 在 primary 執行到站提醒背景工作 | `true` |
+| `REMINDER_ENGINE_INTERVAL_SECONDS` | 背景工作間隔秒數 | `30` |
 
 ### 意見回饋
 
