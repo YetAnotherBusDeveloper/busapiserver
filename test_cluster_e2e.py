@@ -151,7 +151,13 @@ class ClusterEndToEndTests(unittest.TestCase):
         me_direct = self.p.get("/api/v1/auth/me", headers=auth)
         me_forwarded = self.r1.get("/api/v1/auth/me", headers=auth)
         self.assertEqual(me_forwarded.status_code, 200)
-        self.assertEqual(me_forwarded.json(), me_direct.json())
+        # Every authenticated request bumps the device's last_seen_at (whole
+        # seconds), so the two answers may straddle a second boundary.
+        direct, forwarded = me_direct.json(), me_forwarded.json()
+        direct_seen = direct["device"].pop("last_seen_at")
+        forwarded_seen = forwarded["device"].pop("last_seen_at")
+        self.assertEqual(forwarded, direct)
+        self.assertGreaterEqual(forwarded_seen, direct_seen)
         self.assertEqual(self.r1.get("/api/v1/auth/me").status_code, 401)
         loop = self.r1.get("/api/v1/auth/me", headers={"x-yabus-forwarded-by": "r2"})
         self.assertEqual(loop.status_code, 508)
