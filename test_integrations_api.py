@@ -720,14 +720,29 @@ class EventOutboxTests(IntegrationApiTestBase):
 
 
 class AppLinkTests(unittest.TestCase):
+    # Output of the app's own algorithms run with the Dart VM (copies of
+    # BusRepository._routeKeyForRouteId / _parseStopId from
+    # lib/core/bus_repository.dart, `dart run`, 2026-12-10). The Discord bot
+    # repository asserts the same vectors.
+    ROUTE_KEY_VECTORS = (
+        ("TPE307", 355841368),
+        ("NWT10417", 953950041),
+        ("INT9001", 2030543924),
+        ("TXG300", 902455435),
+        ("KHH紅1", 224707172),
+        ("TPE😀", 854885921),
+    )
+    STOP_ID_VECTORS = (
+        ("1001", 1001), (" 42 ", 42), ("+7", 7), ("-3", -3), ("0x1F", 31),
+        ("TPE12345", 1860763547), ("站牌A", 31636061),
+        ("99999999999999999999", 558558417), ("1_000", 534825905), ("", 17),
+    )
+
     def test_app_identifiers_match_the_dart_implementation(self) -> None:
-        # Expected values computed with the app's own Dart functions
-        # (BusRepository._routeKeyForRouteId / _parseStopId) -- see the bot
-        # repository's tests/test_links.py for the generator.
-        self.assertEqual(app_stop_id("1002"), 1002)
-        self.assertEqual(app_stop_id("100100128221"), 100100128221)
-        self.assertEqual(app_stop_id(" 42 "), 42)
-        self.assertGreater(app_stop_id("101-11009"), 0)
+        for routeid, expected in self.ROUTE_KEY_VECTORS:
+            self.assertEqual(app_route_key(routeid), expected, routeid)
+        for raw, expected in self.STOP_ID_VECTORS:
+            self.assertEqual(app_stop_id(raw), expected, repr(raw))
         path = app_route_path("INT1234", pathid=1, stopid="9", dest_stopid="12")
         self.assertTrue(path.startswith(f"/route/inter/{app_route_key('INT1234')}?"))
         self.assertIn("destinationPathId=1", path)

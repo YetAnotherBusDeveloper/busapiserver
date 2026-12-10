@@ -10,6 +10,7 @@ Universal Links, without the app needing anything new to parse.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import urlencode
 
@@ -38,13 +39,29 @@ def _utf16_code_units(text: str) -> list[int]:
     return [data[i] | (data[i + 1] << 8) for i in range(0, len(data), 2)]
 
 
+_DART_INT = re.compile(r"[+-]?(?:0[xX][0-9a-fA-F]+|[0-9]+)")
+_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+
+
+def _dart_int_try_parse(text: str) -> int | None:
+    """``int.tryParse`` on the Dart VM: decimal or 0x-hex, 64-bit, else None."""
+    if not _DART_INT.fullmatch(text):
+        return None
+    negative = text.startswith("-")
+    body = text.lstrip("+-")
+    value = int(body[2:], 16) if body[:2].lower() == "0x" else int(body)
+    value = -value if negative else value
+    return value if _INT64_MIN <= value <= _INT64_MAX else None
+
+
 def app_stop_id(raw: Any) -> int:
     """``BusRepository._parseStopId``: numeric ids as-is, others hashed."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
     text = f"{raw if raw is not None else ''}".strip()
-    try:
-        return int(text)
-    except ValueError:
-        pass
+    parsed = _dart_int_try_parse(text)
+    if parsed is not None:
+        return parsed
     value = 17
     for code_unit in _utf16_code_units(text):
         value = (value * 31 + code_unit) & _MASK31
