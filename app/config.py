@@ -67,11 +67,24 @@ CITY_PREFIX_TO_NAME = {
 CITY_NAME_TO_PREFIX = {city: prefix for prefix, city in CITY_PREFIX_TO_NAME.items()}
 
 
-def load_dotenv(dotenv_path: str | Path) -> None:
+# Set to "1" by ``python -m app.supervisor`` in the API process it starts. The
+# supervisor then owns the Cloudflare Tunnel connector, so the API must never
+# start its embedded one -- whatever ``.env`` says (see app.main).
+SUPERVISED_ENV_VAR = "YABUS_SUPERVISED"
+
+
+def read_dotenv(dotenv_path: str | Path) -> dict[str, str]:
+    """Parse a ``.env`` file without touching ``os.environ``.
+
+    Same rules as ``load_dotenv``: blank lines and ``#`` comments are skipped,
+    an ``export`` prefix is allowed, one level of matching quotes is removed and
+    the first occurrence of a key wins.
+    """
     path = Path(dotenv_path)
     if not path.exists():
-        return
+        return {}
 
+    values: dict[str, str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -84,12 +97,21 @@ def load_dotenv(dotenv_path: str | Path) -> None:
         key, value = line.split("=", 1)
         key = key.strip()
         value = value.strip()
-        if not key or key in os.environ:
+        if not key or key in values:
             continue
 
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1]
-        os.environ[key] = value
+        values[key] = value
+    return values
+
+
+def load_dotenv(dotenv_path: str | Path) -> None:
+    # Only fills variables that are absent: a variable that is set, even to an
+    # empty string, always wins over .env.
+    for key, value in read_dotenv(dotenv_path).items():
+        if key not in os.environ:
+            os.environ[key] = value
 
 
 def _env_bool(value: str | None, default: bool) -> bool:

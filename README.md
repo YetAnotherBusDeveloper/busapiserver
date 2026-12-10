@@ -319,16 +319,17 @@ REPLICA_SYNC_INTERVAL=300
 - 多節點建議改用獨立於 API 程序之外的 supervisor 啟動，而不是 `app/main.py` 內建的 pycloudflared：
 
 ```bash
-# 預設以 uvicorn app.main:app --host $API_HOST --port $API_PORT 啟動 API
+# 預設以 uvicorn app.main:app --host $API_HOST --port $API_PORT 啟動 API。
+# 權杖與 SUPERVISOR_* 設定可放在環境變數或專案的 .env（環境變數優先，與 API 相同）。
 CLOUDFLARED_TUNNEL_TOKEN=<tunnel token> YABUS_SUPERVISOR_STATUS_FILE=./cluster/supervisor.json \
   python -m app.supervisor
 # 或自訂 API 指令
 python -m app.supervisor -- uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-- supervisor 只在 `/health/ready` 連續成功 `SUPERVISOR_RECOVERY_THRESHOLD`（預設 3）次後才啟動 cloudflared connector；連續失敗 `SUPERVISOR_FAILURE_THRESHOLD`（預設 3）次、API 崩潰（含 SIGSEGV／Windows access violation，會記錄解碼後的結束原因）、結束或卡住（`SUPERVISOR_HANG_TIMEOUT` 秒沒有回應，會被強制終止並重啟）時立即停止 connector。子程序以退避重啟；收到 SIGTERM／Ctrl+C 時先停 connector 再停 API。tunnel 權杖只透過環境變數 `TUNNEL_TOKEN` 交給 cloudflared（不出現在命令列），並從 API 程序的環境中移除，避免內建 tunnel 同時啟動。cloudflared 執行檔可用 `CLOUDFLARED_PATH` 指定，否則由 pycloudflared 取得。
+- supervisor 只在 `/health/ready` 連續成功 `SUPERVISOR_RECOVERY_THRESHOLD`（預設 3）次後才啟動 cloudflared connector；連續失敗 `SUPERVISOR_FAILURE_THRESHOLD`（預設 3）次、API 崩潰（含 SIGSEGV／Windows access violation，會記錄解碼後的結束原因）、結束或卡住（`SUPERVISOR_HANG_TIMEOUT` 秒沒有回應，會被強制終止並重啟）時立即停止 connector。子程序以退避重啟；收到 SIGTERM／Ctrl+C 時先停 connector 再停 API。tunnel 權杖只透過環境變數 `TUNNEL_TOKEN` 交給 cloudflared（不出現在命令列；`.env` 中的其他秘密不會傳給 cloudflared）。supervisor 啟動的 API 程序會帶有 `YABUS_SUPERVISED=1`，且 `CLOUDFLARED_TUNNEL_TOKEN` 被設為空字串——API 載入 `.env` 時只補上**未設定**的變數，因此即使權杖寫在 `.env`，內建 tunnel 也不會和 supervisor 的 connector 同時啟動。cloudflared 執行檔可用 `CLOUDFLARED_PATH` 指定，否則由 pycloudflared 取得。
 - 所有節點使用**同一個** tunnel 權杖，由 Cloudflare 在已連線的 connector 之間分配流量；節點未就緒時沒有 connector，就不會收到流量。
-- 從內建 tunnel 轉換：把 `CLOUDFLARED_TUNNEL_TOKEN` 交給 supervisor、改用 `python -m app.supervisor` 啟動即可（supervisor 會從 API 的環境移除權杖）。內建 tunnel 仍保留給單機部署；在 replica 上它會等到節點就緒才連線。
+- 從內建 tunnel 轉換：改用 `python -m app.supervisor` 啟動即可，權杖可留在 `.env` 或環境變數（supervisor 讀取後只交給 cloudflared，API 的內建 tunnel 由 `YABUS_SUPERVISED=1` 停用）。不要再另外用 uvicorn 啟動帶有權杖的 API，否則會多出一個不受監控的 connector。內建 tunnel 仍保留給單機部署；在 replica 上它會等到節點就緒才連線。
 
 ### 遷移與回滾
 
@@ -389,7 +390,7 @@ FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣�
 | 變數 | 說明 | 預設值 |
 | --- | --- | --- |
 | `CORS_ORIGINS` | 逗號分隔的允許 CORS 來源。Flutter Web 本機開發請包含 `http://localhost:8080` 與 `http://127.0.0.1:8080` | *(空，停用 CORS)* |
-| `CLOUDFLARED_TUNNEL_TOKEN` | 設定後會在啟動時自動建立 Cloudflare Tunnel | *(未設定)* |
+| `CLOUDFLARED_TUNNEL_TOKEN` | 設定後會在啟動時自動建立 Cloudflare Tunnel（以 `python -m app.supervisor` 啟動時改由 supervisor 的 connector 使用，API 內建 tunnel 不啟動） | *(未設定)* |
 
 ### 多伺服器（詳見「多伺服器部署」）
 
@@ -414,6 +415,7 @@ FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣�
 | `REPLICA_ACTIVATION_GRACE` | 啟用新 generation 後補差量前的等待秒數 | `60` |
 | `REPLICA_ANALYTICS_SPOOL_MAX_ROWS`／`REPLICA_ANALYTICS_SHIP_INTERVAL` | 分析 spool 上限列數／送出間隔秒數 | `200000`／`30` |
 | `YABUS_SUPERVISOR_STATUS_FILE` | supervisor 狀態檔路徑（API 讀取後顯示於 service-status） | *(未設定)* |
+| `YABUS_SUPERVISED` | supervisor 對 API 子程序設為 `1`；值為 `1`／`true`／`yes`／`on` 時 API 一律不啟動內建 tunnel，不論權杖從何而來。通常不需手動設定 | *(未設定)* |
 | `API_HOST`／`API_PORT` | supervisor 預設 API 指令的位址與埠 | `127.0.0.1`／`8000` |
 | `SUPERVISOR_INTERVAL`／`SUPERVISOR_FAILURE_THRESHOLD`／`SUPERVISOR_RECOVERY_THRESHOLD`／`SUPERVISOR_HANG_TIMEOUT`／`SUPERVISOR_STARTUP_TIMEOUT` | supervisor 探測間隔、門檻與逾時 | `2`／`3`／`3`／`15`／`300` |
 | `CLOUDFLARED_PATH` | supervisor 使用的 cloudflared 執行檔 | 由 pycloudflared 取得 |

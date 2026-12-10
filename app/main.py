@@ -34,7 +34,7 @@ from app.city_buses import CityBusesService
 from app.cluster.config import ClusterConfig
 from app.cluster.middleware import ClusterMiddleware
 from app.cluster.runtime import ClusterRuntime
-from app.config import get_settings
+from app.config import SUPERVISED_ENV_VAR, get_settings
 from app.eta_observations import build_collector
 from app.integrations.common import install_error_handler
 from app.integrations.engine import IntegrationEngine
@@ -178,6 +178,20 @@ def _run_weekly_static_sync(app: FastAPI, stop_event: threading.Event) -> None:
             # Avoid tight error loop.
             if not stop_event.wait(timeout=60):
                 continue
+
+
+def _embedded_tunnel_token() -> str | None:
+    """Token for the in-process tunnel, or None when it must not start.
+
+    Under ``python -m app.supervisor`` the supervisor runs the connector and
+    marks this process with ``YABUS_SUPERVISED=1`` (and an explicitly empty
+    ``CLOUDFLARED_TUNNEL_TOKEN``). Both are in the environment before startup,
+    and ``.env`` loading only fills absent variables, so a token kept in
+    ``.env`` can never bring back an unsupervised second connector.
+    """
+    if (os.getenv(SUPERVISED_ENV_VAR) or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return None
+    return os.getenv("CLOUDFLARED_TUNNEL_TOKEN") or None
 
 
 async def _start_tunnel(app: FastAPI, token: str) -> None:
@@ -337,7 +351,9 @@ async def lifespan(app: FastAPI):
 
     # Nothing in the app depends on the tunnel being up, so let it connect in the
     # background instead of holding startup open for it.
-    tunnel_token = os.getenv("CLOUDFLARED_TUNNEL_TOKEN")
+    tunnel_token = _embedded_tunnel_token()
+    if tunnel_token is None and os.getenv(SUPERVISED_ENV_VAR):
+        LOGGER.info("running under app.supervisor; embedded Cloudflare tunnel disabled")
     if tunnel_token:
         app.state.tunnel_task = asyncio.create_task(_start_tunnel(app, tunnel_token))
 

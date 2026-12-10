@@ -18,8 +18,11 @@ violations), exits, or hangs (no probe answer for ``--hang-timeout`` seconds,
 after which the API is killed and restarted). A replica whose primary is down
 still answers ready -- guest mode -- so it stays exposed. Crashed children are
 restarted with exponential backoff; SIGTERM/SIGINT stop the connector first,
-then the API. ``CLOUDFLARED_TUNNEL_TOKEN`` is removed from the API child's
-environment so the embedded tunnel in ``app.main`` never starts alongside.
+then the API. The API child's environment carries ``YABUS_SUPERVISED=1`` and
+an empty ``CLOUDFLARED_TUNNEL_TOKEN`` (which the API's ``.env`` loader never
+overrides), so the embedded tunnel in ``app.main`` never starts alongside the
+supervised connector. The supervisor itself reads the token from the
+environment or the project's ``.env`` (environment first, exactly like the API).
 
 A JSON status file (``--status-file`` / ``YABUS_SUPERVISOR_STATUS_FILE``) is
 rewritten atomically every cycle; the API reads it for ``/api/v1/service-status``.
@@ -467,10 +470,32 @@ def _resolve_cloudflared(env: dict[str, str]) -> str:
     return download(get_info())
 
 
-def build_connector(env: dict[str, str]) -> tuple[list[str] | None, dict[str, str]]:
-    override = env.get("SUPERVISOR_CONNECTOR_COMMAND")
-    connector_env = {k: v for k, v in env.items() if k != "CLOUDFLARED_TUNNEL_TOKEN"}
-    token = env.get("CLOUDFLARED_TUNNEL_TOKEN")
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+
+def load_supervisor_env(environ: dict[str, str], dotenv_path: Path | None) -> dict[str, str]:
+    """Configuration the supervisor acts on: the project's ``.env`` overlaid by
+    the process environment -- the same precedence the API applies."""
+    from app.config import read_dotenv
+
+    values = read_dotenv(dotenv_path) if dotenv_path is not None else {}
+    values.update(environ)
+    return values
+
+
+def build_connector(
+    config_env: dict[str, str], process_env: dict[str, str] | None = None
+) -> tuple[list[str] | None, dict[str, str]]:
+    """Connector command and environment.
+
+    ``config_env`` (process environment + ``.env``) decides the token and the
+    binary; the child inherits only ``process_env`` (other ``.env`` secrets
+    are not handed to cloudflared) plus ``TUNNEL_TOKEN``.
+    """
+    process_env = config_env if process_env is None else process_env
+    override = config_env.get("SUPERVISOR_CONNECTOR_COMMAND")
+    connector_env = {k: v for k, v in process_env.items() if k != "CLOUDFLARED_TUNNEL_TOKEN"}
+    token = config_env.get("CLOUDFLARED_TUNNEL_TOKEN")
     if override:
         if token:
             connector_env["TUNNEL_TOKEN"] = token
@@ -478,37 +503,48 @@ def build_connector(env: dict[str, str]) -> tuple[list[str] | None, dict[str, st
     if not token:
         return None, connector_env
     connector_env["TUNNEL_TOKEN"] = token
-    command = [_resolve_cloudflared(env), "tunnel", "--no-autoupdate", "run"]
+    command = [_resolve_cloudflared(config_env), "tunnel", "--no-autoupdate", "run"]
     return command, connector_env
 
 
 def build_api_env(env: dict[str, str], status_file: Path | None) -> dict[str, str]:
-    # The connector token never reaches the API process: it would otherwise
-    # also start the embedded tunnel and expose itself without supervision.
-    api_env = {k: v for k, v in env.items() if k != "CLOUDFLARED_TUNNEL_TOKEN"}
+    """Environment of the supervised API process.
+
+    The supervisor owns the connector; the API must never start its embedded
+    one. Merely removing ``CLOUDFLARED_TUNNEL_TOKEN`` is not enough because the
+    API's ``.env`` loading refills absent variables, so the token is set to an
+    empty string (``.env`` never overrides a set variable) and the process is
+    marked supervised, which ``app.main`` honours regardless of the token.
+    """
+    from app.config import SUPERVISED_ENV_VAR
+
+    api_env = dict(env)
+    api_env["CLOUDFLARED_TUNNEL_TOKEN"] = ""
+    api_env[SUPERVISED_ENV_VAR] = "1"
     if status_file is not None:
         api_env["YABUS_SUPERVISOR_STATUS_FILE"] = str(status_file)
     return api_env
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
+def parse_args(argv: list[str], env: dict[str, str] | None = None) -> argparse.Namespace:
+    env = dict(os.environ) if env is None else env
     if "--" in argv:
         index = argv.index("--")
         own, api_command = argv[:index], argv[index + 1 :]
     else:
         own, api_command = argv, []
     parser = argparse.ArgumentParser(prog="python -m app.supervisor")
-    host = os.getenv("API_HOST", "127.0.0.1")
-    port = os.getenv("API_PORT", "8000")
+    host = env.get("API_HOST", "127.0.0.1")
+    port = env.get("API_PORT", "8000")
     probe_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    parser.add_argument("--ready-url", default=os.getenv("SUPERVISOR_READY_URL", f"http://{probe_host}:{port}/health/ready"))
-    parser.add_argument("--interval", type=float, default=float(os.getenv("SUPERVISOR_INTERVAL", "2")))
-    parser.add_argument("--failure-threshold", type=int, default=int(os.getenv("SUPERVISOR_FAILURE_THRESHOLD", "3")))
-    parser.add_argument("--recovery-threshold", type=int, default=int(os.getenv("SUPERVISOR_RECOVERY_THRESHOLD", "3")))
-    parser.add_argument("--hang-timeout", type=float, default=float(os.getenv("SUPERVISOR_HANG_TIMEOUT", "15")))
-    parser.add_argument("--startup-timeout", type=float, default=float(os.getenv("SUPERVISOR_STARTUP_TIMEOUT", "300")))
-    parser.add_argument("--stop-grace", type=float, default=float(os.getenv("SUPERVISOR_STOP_GRACE", "20")))
-    parser.add_argument("--status-file", default=os.getenv("YABUS_SUPERVISOR_STATUS_FILE", ""))
+    parser.add_argument("--ready-url", default=env.get("SUPERVISOR_READY_URL", f"http://{probe_host}:{port}/health/ready"))
+    parser.add_argument("--interval", type=float, default=float(env.get("SUPERVISOR_INTERVAL", "2")))
+    parser.add_argument("--failure-threshold", type=int, default=int(env.get("SUPERVISOR_FAILURE_THRESHOLD", "3")))
+    parser.add_argument("--recovery-threshold", type=int, default=int(env.get("SUPERVISOR_RECOVERY_THRESHOLD", "3")))
+    parser.add_argument("--hang-timeout", type=float, default=float(env.get("SUPERVISOR_HANG_TIMEOUT", "15")))
+    parser.add_argument("--startup-timeout", type=float, default=float(env.get("SUPERVISOR_STARTUP_TIMEOUT", "300")))
+    parser.add_argument("--stop-grace", type=float, default=float(env.get("SUPERVISOR_STOP_GRACE", "20")))
+    parser.add_argument("--status-file", default=env.get("YABUS_SUPERVISOR_STATUS_FILE", ""))
     parser.add_argument("--no-api", action="store_true", help="only supervise the connector (API managed elsewhere)")
     args = parser.parse_args(own)
     if args.no_api:
@@ -525,11 +561,15 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s level=%(levelname)s logger=%(name)s %(message)s",
     )
-    args = parse_args(list(sys.argv[1:] if argv is None else argv))
-    env = dict(os.environ)
-    connector_command, connector_env = build_connector(env)
+    process_env = dict(os.environ)
+    # Read the token (and every supervisor setting) the way the API would: a
+    # token kept only in .env must start the supervised connector, not an
+    # embedded one inside the API.
+    config_env = load_supervisor_env(process_env, PROJECT_DIR / ".env")
+    args = parse_args(list(sys.argv[1:] if argv is None else argv), config_env)
+    connector_command, connector_env = build_connector(config_env, process_env)
     status_file = Path(args.status_file).resolve() if args.status_file else None
-    api_env = build_api_env(env, status_file)
+    api_env = build_api_env(process_env, status_file)
     supervisor = Supervisor(
         api_command=args.api_command,
         connector_command=connector_command,

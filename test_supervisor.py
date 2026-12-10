@@ -11,8 +11,22 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from app.supervisor import Supervisor, build_api_env, build_connector, describe_exit
+from fastapi.testclient import TestClient
+
+import app.main as app_main
+from app.config import SUPERVISED_ENV_VAR, load_dotenv
+from app.db import set_db_path_overrides
+from app.supervisor import (
+    Supervisor,
+    build_api_env,
+    build_connector,
+    describe_exit,
+    load_supervisor_env,
+    parse_args,
+)
+from cluster_test_utils import make_settings, primary_config
 
 FAKE_API = textwrap.dedent(
     """
@@ -184,9 +198,130 @@ class SupervisorUnitTests(unittest.TestCase):
         self.assertEqual(connector_env["TUNNEL_TOKEN"], "secret-token")
         self.assertNotIn("CLOUDFLARED_TUNNEL_TOKEN", connector_env)
         api_env = build_api_env(env, Path("status.json"))
-        self.assertNotIn("CLOUDFLARED_TUNNEL_TOKEN", api_env)
+        # Blanked (not removed: .env would refill an absent variable) and marked.
+        self.assertEqual(api_env["CLOUDFLARED_TUNNEL_TOKEN"], "")
+        self.assertEqual(api_env[SUPERVISED_ENV_VAR], "1")
         self.assertEqual(api_env["YABUS_SUPERVISOR_STATUS_FILE"], "status.json")
+        self.assertEqual(env["CLOUDFLARED_TUNNEL_TOKEN"], "secret-token")  # input untouched
         self.assertEqual(build_connector({"PATH": "x"})[0], None)
+
+
+_TUNNEL_KEYS = ("CLOUDFLARED_TUNNEL_TOKEN", SUPERVISED_ENV_VAR)
+
+
+def _environ_without_tunnel_keys(**extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _TUNNEL_KEYS}
+    env.update(extra)
+    return env
+
+
+class SupervisedTunnelTests(unittest.TestCase):
+    """A token kept in .env must start exactly one connector: the supervised one.
+
+    The API re-reads .env on startup (Settings.from_env -> load_dotenv), which
+    fills variables absent from its environment, so the supervisor can neither
+    rely on removing the token nor on the token being absent from .env.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.dotenv = self.root / ".env"
+        self.dotenv.write_text(
+            "CLOUDFLARED_TUNNEL_TOKEN=dotenv-token\n"
+            "CLOUDFLARED_PATH=/opt/cloudflared\n"
+            "TDX_CLIENT_SECRET=dotenv-only-secret\n"
+            "SUPERVISOR_INTERVAL=7\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        set_db_path_overrides(None)
+        self._tmp.cleanup()
+
+    def _api_environ(self, process_env: dict[str, str]) -> dict[str, str]:
+        """os.environ of the supervised API after its own .env loading."""
+        api_env = build_api_env(process_env, None)
+        with mock.patch.dict(os.environ, api_env, clear=True):
+            load_dotenv(self.dotenv)  # what Settings.from_env() does
+            return dict(os.environ)
+
+    def test_supervisor_resolves_token_from_dotenv_with_environment_first(self) -> None:
+        process_env = {"PATH": "x"}
+        config_env = load_supervisor_env(process_env, self.dotenv)
+        command, connector_env = build_connector(config_env, process_env)
+        self.assertEqual(command, ["/opt/cloudflared", "tunnel", "--no-autoupdate", "run"])
+        self.assertEqual(connector_env["TUNNEL_TOKEN"], "dotenv-token")
+        self.assertNotIn("dotenv-token", " ".join(command))
+        # Only the token is taken from .env; other .env secrets stay out of
+        # cloudflared's environment.
+        self.assertNotIn("TDX_CLIENT_SECRET", connector_env)
+        self.assertNotIn("CLOUDFLARED_TUNNEL_TOKEN", connector_env)
+        self.assertEqual(parse_args([], config_env).interval, 7.0)
+
+        process_env = {"PATH": "x", "CLOUDFLARED_TUNNEL_TOKEN": "env-token", "SUPERVISOR_INTERVAL": "3"}
+        config_env = load_supervisor_env(process_env, self.dotenv)
+        _, connector_env = build_connector(config_env, process_env)
+        self.assertEqual(connector_env["TUNNEL_TOKEN"], "env-token")
+        self.assertEqual(parse_args([], config_env).interval, 3.0)
+        self.assertEqual(load_supervisor_env({"PATH": "x"}, self.root / "missing.env"), {"PATH": "x"})
+
+    def test_dotenv_cannot_restore_the_api_token(self) -> None:
+        cases = {
+            "token only in .env": _environ_without_tunnel_keys(),
+            "token in environment and .env": _environ_without_tunnel_keys(CLOUDFLARED_TUNNEL_TOKEN="env-token"),
+        }
+        for name, process_env in cases.items():
+            with self.subTest(name):
+                environ = self._api_environ(process_env)
+                self.assertEqual(environ["CLOUDFLARED_TUNNEL_TOKEN"], "")
+                self.assertEqual(environ[SUPERVISED_ENV_VAR], "1")
+                self.assertEqual(environ["TDX_CLIENT_SECRET"], "dotenv-only-secret")  # .env still loads
+                with mock.patch.dict(os.environ, environ, clear=True):
+                    self.assertIsNone(app_main._embedded_tunnel_token())
+
+    def test_supervised_flag_alone_disables_the_embedded_tunnel(self) -> None:
+        for flag in ("1", "true", "YES", " on "):
+            with self.subTest(flag=flag), mock.patch.dict(
+                os.environ, _environ_without_tunnel_keys(CLOUDFLARED_TUNNEL_TOKEN="tok", **{SUPERVISED_ENV_VAR: flag}), clear=True
+            ):
+                self.assertIsNone(app_main._embedded_tunnel_token())
+        for flag in (None, "", "0", "false"):
+            extra = {} if flag is None else {SUPERVISED_ENV_VAR: flag}
+            with self.subTest(flag=flag), mock.patch.dict(
+                os.environ, _environ_without_tunnel_keys(CLOUDFLARED_TUNNEL_TOKEN="tok", **extra), clear=True
+            ):
+                self.assertEqual(app_main._embedded_tunnel_token(), "tok")
+
+    def _run_lifespan(self, environ: dict[str, str]) -> tuple[mock.AsyncMock, object]:
+        settings = make_settings(self.root)
+        api = app_main.create_app(settings, cluster_config=primary_config(self.root))
+        with mock.patch.dict(os.environ, environ, clear=True), mock.patch(
+            "app.main._start_tunnel", new_callable=mock.AsyncMock
+        ) as start_tunnel, mock.patch("app.main._reconcile_database_versions"), TestClient(api) as client:
+            self.assertEqual(client.get("/health/live").status_code, 200)
+            return start_tunnel, api.state.tunnel_task
+
+    def test_supervised_api_lifespan_never_starts_embedded_tunnel(self) -> None:
+        cases = {
+            "token only in .env": _environ_without_tunnel_keys(),
+            "token in environment and .env": _environ_without_tunnel_keys(CLOUDFLARED_TUNNEL_TOKEN="env-token"),
+        }
+        for name, process_env in cases.items():
+            with self.subTest(name):
+                start_tunnel, tunnel_task = self._run_lifespan(self._api_environ(process_env))
+                start_tunnel.assert_not_called()
+                self.assertIsNone(tunnel_task)
+
+    def test_unsupervised_api_still_starts_embedded_tunnel_from_dotenv(self) -> None:
+        # Control: single-process deployments keep the embedded connector.
+        with mock.patch.dict(os.environ, _environ_without_tunnel_keys(), clear=True):
+            load_dotenv(self.dotenv)
+            environ = dict(os.environ)
+        start_tunnel, tunnel_task = self._run_lifespan(environ)
+        start_tunnel.assert_called_once()
+        self.assertEqual(start_tunnel.call_args.args[1], "dotenv-token")
+        self.assertIsNotNone(tunnel_task)
 
 
 if __name__ == "__main__":
