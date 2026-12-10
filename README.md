@@ -295,11 +295,11 @@ REPLICA_SYNC_INTERVAL=300
 
 ### 靜態資料同步
 
-- primary 照舊執行每週 TDX 同步與版本計算。設定 `PRIMARY_INTERNAL_TOKEN` 後，排程執行緒會在啟動對帳後、每次同步後、以及每分鐘檢查一次，以 **SQLite 線上備份 API**（包含尚未 checkpoint 的 WAL 內容；不會直接複製正在使用的資料庫檔）建立快照：主資料庫、下載資料庫、各縣市資料庫為同一個 generation，複本的 `database_versions` 與每個檔案的內容雜湊都會再驗證一次，附上 SHA-256 與大小寫入 manifest，原子地發佈（保留目前與前一個 generation）。快照與同步跑在同一條執行緒上，不會交錯。
+- primary 照舊執行每週 TDX 同步與版本計算。設定 `PRIMARY_INTERNAL_TOKEN` 後，排程執行緒會在啟動對帳後、每次同步後、以及每分鐘檢查一次，以 **SQLite 線上備份 API**（包含尚未 checkpoint 的 WAL 內容；不會直接複製正在使用的資料庫檔）建立快照：主資料庫、下載資料庫、各縣市資料庫為同一個 generation。備份出來的檔案只當暫存：會先刪除該檔案靜態 schema 沒定義的所有資料表／view／trigger（例如舊版部署留在 `bus.db` 的帳號資料表），再以 `VACUUM INTO` 重建成新檔，讓已刪除的資料（包括啟動遷移時 `DROP` 掉的舊帳號資料殘留在釋放頁中的內容）不會跟著分發到 replica。複本的 `database_versions` 與每個檔案的內容雜湊都會再驗證一次，附上 SHA-256 與大小寫入 manifest，原子地發佈（保留目前與前一個 generation）。快照與同步跑在同一條執行緒上，不會交錯。
 - replica 每 `REPLICA_SYNC_INTERVAL` 秒（±10% 抖動）以 ETag 檢查 manifest；有新 generation 時先檢查磁碟空間，串流下載到暫存目錄並驗證大小、SHA-256、`PRAGMA integrity_check`（`REPLICA_SYNC_INTEGRITY_CHECK=quick` 可改 quick_check）、版本與 manifest 一致，接著把節點本地執行狀態併入，最後**切換新連線使用的路徑**完成啟用：每個 generation 放在獨立目錄，不會把檔案改名蓋過仍有連線或 `-wal`／`-shm` 的資料庫，正在進行的請求在舊 generation 上完成。`active.json` 記錄目前與前一個（last-known-good）generation，重啟後不需 primary 即可繼續服務。
 - 失敗時保留目前的 generation，以指數退避加 full jitter（`REPLICA_SYNC_RETRY_BASE`～`REPLICA_SYNC_RETRY_MAX`）重試；同一節點的同步不會重疊。replica 從不自行計算或遞增版本；若 primary 發佈較低的版本（例如從備份還原）會記錄警告並跟隨 primary。
 - **節點本地執行狀態**：`stop_travel_times` 中 `source='eta'` 的列是各節點從即時 ETA 學到的旅行時間，`tdx_fetch_state` 中非 `static:*` 的列是各節點的即時抓取紀錄，兩者都不從 primary 複製。啟用新 generation 時，本機的列會帶入新 generation（本機優先；primary 的列只補本機沒有的區段；路線已不存在的列會隨外鍵刪除）；複製之後、切換之前寫入舊 generation 的資料，會在 `REPLICA_ACTIVATION_GRACE` 秒後以樣本數加權的精確差量補進新 generation。從單機轉成 replica 時，第一次啟用會帶入原本 `bus.db` 學到的旅行時間。
-- 每個 generation 約佔一份完整資料庫的空間；primary 另外保留兩份快照，replica 保留兩個 generation。資料放在 `CLUSTER_DATA_DIR`（預設 `bus.db` 同目錄下的 `cluster/`）。
+- 每個 generation 約佔一份完整資料庫的空間；primary 另外保留兩份快照，replica 保留兩個 generation。建立快照時暫時需要多一份資料庫大小的磁碟空間（暫存備份加上 `VACUUM INTO` 的輸出）。舊格式（未經上述清理）的 generation 不會被載入、重用、保留為前一版或提供下載，primary 下次發佈時會刪除。資料放在 `CLUSTER_DATA_DIR`（預設 `bus.db` 同目錄下的 `cluster/`）。
 
 ### 其他背景工作
 

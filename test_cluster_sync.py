@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from contextlib import closing
+import hashlib
+import json
+import shutil
 
 import sqlite3
 import tempfile
@@ -17,13 +20,17 @@ from app.cluster.replica_sync import (
     SyncError,
     validate_manifest,
 )
-from app.cluster.snapshots import SnapshotPublisher, read_published_versions
+from app.cluster.snapshots import SnapshotPublisher, backup_database, read_published_versions
 from app.db import (
+    APP_SCHEMA_SQL,
+    APP_TABLES,
     DOWNLOAD_VERSION_TABLES,
     MAIN_VERSION_TABLES,
     connect,
     get_connection,
     hash_tables,
+    init_app_db,
+    migrate_app_tables_from_main,
     resolve_db_path,
     set_db_path_overrides,
 )
@@ -137,6 +144,111 @@ class SnapshotPublisherTests(ClusterSyncTestCase):
         for bad in ("../bus.db", "/etc/passwd", "downloads/../../x.db", "manifest.json", "downloads\\bus.db"):
             self.assertIsNone(self.publisher.generation_file(generation, bad), bad)
         self.assertIsNone(self.publisher.generation_file("0" * 24, "bus.db"))
+
+
+# Synthetic stand-in for private account data; never real data.
+LEGACY_MARKER = "synthetic-private-oauth-subject-7f3a9c"
+
+
+class LegacyAppDataSnapshotTests(ClusterSyncTestCase):
+    """Old deployments kept account data in bus.db. Startup moves it to app.db
+    and DROPs the tables, but SQLite keeps dropped rows in free pages
+    (secure_delete is off by default) and the backup API copies every page --
+    so a snapshot must be rebuilt from allowlisted static content only."""
+
+    def _seed_legacy_app_tables(self, *, drop: bool) -> None:
+        with get_connection(self.primary_settings.db_path) as connection:
+            connection.executescript(APP_SCHEMA_SQL)
+            for index in range(300):
+                connection.execute(
+                    "INSERT INTO accounts (id, role, created_at, updated_at) VALUES (?, 'user', 1, 1)",
+                    (index + 1,),
+                )
+                connection.execute(
+                    "INSERT INTO account_oauth_identities (provider, provider_user_id, account_id, email,"
+                    " display_name, created_at, updated_at) VALUES ('google', ?, ?, ?, ?, 1, 1)",
+                    (f"{LEGACY_MARKER}-{index}", index + 1, f"{LEGACY_MARKER}@example.invalid", LEGACY_MARKER),
+                )
+            connection.commit()
+        if drop:
+            init_app_db(self.primary_settings.app_db_path)
+            self.assertTrue(
+                migrate_app_tables_from_main(self.primary_settings.db_path, self.primary_settings.app_db_path)
+            )
+            with get_connection(self.primary_settings.db_path) as connection:
+                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master")}
+            self.assertFalse(names & set(APP_TABLES))  # gone from the schema...
+
+    def _assert_snapshot_clean(self, generation: str) -> None:
+        snapshot_dir = self.root / "primary" / "cluster" / "snapshots" / generation
+        for path in snapshot_dir.rglob("*.db"):
+            self.assertFalse(LEGACY_MARKER.encode() in path.read_bytes(), f"synthetic legacy data found in {path.name}")
+        with closing(sqlite3.connect(snapshot_dir / "bus.db")) as copy:
+            names = {row[0] for row in copy.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            self.assertEqual(copy.execute("PRAGMA freelist_count").fetchone()[0], 0)
+            routes = copy.execute("SELECT COUNT(*) FROM routes").fetchone()[0]
+        self.assertFalse(names & set(APP_TABLES))
+        self.assertTrue(set(MAIN_VERSION_TABLES) <= names)
+        self.assertEqual(routes, 1)
+        versions = read_published_versions(self.primary_settings.db_path)
+        self.assertEqual(
+            hash_tables(snapshot_dir / "bus.db", MAIN_VERSION_TABLES), versions["main"]["content_hash"]
+        )
+
+    def test_snapshot_does_not_carry_dropped_legacy_account_rows(self) -> None:
+        self._seed_legacy_app_tables(drop=True)
+        # ...but still in the bytes a plain backup copies (the reported leak).
+        plain = self.root / "plain-backup.db"
+        backup_database(Path(self.primary_settings.db_path), plain)
+        if LEGACY_MARKER.encode() not in plain.read_bytes():
+            self.skipTest("this SQLite build erases dropped pages (secure_delete compiled on)")
+        self._assert_snapshot_clean(self.publisher.ensure_current())
+
+    def test_snapshot_drops_non_static_tables_left_in_bus_db(self) -> None:
+        # Migration never ran (or failed): the tables are still live in bus.db.
+        self._seed_legacy_app_tables(drop=False)
+        self._assert_snapshot_clean(self.publisher.ensure_current())
+
+    def test_generations_built_before_sanitizing_are_never_reused_or_served(self) -> None:
+        snapshots = self.root / "primary" / "cluster" / "snapshots"
+        built = self.publisher.ensure_current()
+        manifest = json.loads((snapshots / built / "manifest.json").read_text(encoding="utf-8"))
+        # Recreate what the pre-fix code left behind: a format-1 generation under
+        # the old id (no format in the id), published as current.
+        entries = [(item["name"], item["version"], item["content_hash"]) for item in manifest["files"]]
+        legacy = hashlib.sha256(json.dumps(sorted(entries), separators=(",", ":")).encode()).hexdigest()[:24]
+        self.assertNotEqual(legacy, built)
+        shutil.copytree(snapshots / built, snapshots / legacy)
+        shutil.rmtree(snapshots / built)
+        manifest.update(format=1, generation=legacy)
+        (snapshots / legacy / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (snapshots / "current.json").write_text(
+            json.dumps({"generation": legacy, "previous": None, "published_at": 1}), encoding="utf-8"
+        )
+
+        restarted = SnapshotPublisher(self.primary_settings, snapshots, node_id="p1")
+        self.assertIsNone(restarted.manifest)  # not published after a restart
+        self.assertIsNone(restarted.generation_file(legacy, "bus.db"))  # nor served
+        rebuilt = restarted.ensure_current()
+        self.assertNotEqual(rebuilt, legacy)
+        self.assertEqual(restarted.manifest["format"], 2)
+        pointer = json.loads((snapshots / "current.json").read_text(encoding="utf-8"))
+        self.assertEqual(pointer, {**pointer, "generation": rebuilt, "previous": None})  # not kept as fallback
+        self.assertFalse((snapshots / legacy).exists())  # garbage-collected
+        self.assertIsNone(restarted.generation_file(legacy, "bus.db"))
+
+    def test_same_id_with_old_format_is_rebuilt_not_reused(self) -> None:
+        snapshots = self.root / "primary" / "cluster" / "snapshots"
+        generation = self.publisher.ensure_current()
+        manifest_path = snapshots / generation / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["format"] = 1
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        restarted = SnapshotPublisher(self.primary_settings, snapshots, node_id="p1")
+        self.assertIsNone(restarted.manifest)
+        self.assertEqual(restarted.ensure_current(), generation)
+        self.assertEqual(json.loads(manifest_path.read_text(encoding="utf-8"))["format"], 2)
 
 
 class ReplicaSyncTests(ClusterSyncTestCase):
@@ -290,6 +402,9 @@ class ReplicaSyncTests(ClusterSyncTestCase):
 class RuntimeStatePreservationTests(ClusterSyncTestCase):
     def setUp(self) -> None:
         super().setUp()
+        # These tests apply pending deltas explicitly (force=True); a long grace
+        # keeps "deferred" deterministic however long a snapshot build takes.
+        self.config = replica_config(self.root / "replica", replica_activation_grace=3600.0)
         self.publisher.ensure_current()
 
     def _eta(self, path, routeid="TPE100", from_seq=1):

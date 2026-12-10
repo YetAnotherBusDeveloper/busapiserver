@@ -6,6 +6,14 @@ SQLite online backup API (which includes committed-but-uncheckpointed WAL
 content; live files are never copied byte-wise) and verified against the
 versions recorded in ``database_versions``.
 
+Each backup is only a staging copy: the backup API copies every page,
+including free pages that may still hold rows of tables dropped earlier --
+notably account data that old deployments kept in ``bus.db`` and the startup
+migration moved to ``app.db`` (``secure_delete`` is off by default). Before
+anything is hashed or published, every table/view/trigger that the file's
+static schema does not define is dropped from the staging copy, and the file
+is rebuilt with ``VACUUM INTO`` so it holds live allowlisted content only.
+
 Layout under ``<CLUSTER_DATA_DIR>/snapshots``::
 
     current.json              {"generation": ..., "previous": ...}
@@ -34,8 +42,11 @@ import uuid
 from typing import Any, Callable
 
 from app.db import (
+    CITY_SCHEMA_SQL,
     CITY_VERSION_TABLES,
+    DOWNLOAD_SCHEMA_SQL,
     DOWNLOAD_VERSION_TABLES,
+    MAIN_SCHEMA_SQL,
     MAIN_VERSION_TABLES,
     get_readonly_connection,
     hash_tables,
@@ -44,7 +55,10 @@ from app.logging_utils import get_logger
 
 LOGGER = get_logger("cluster.snapshots")
 
-MANIFEST_FORMAT = 1
+# 2: files are sanitized (allowlisted schema only, rebuilt by VACUUM INTO).
+# Format-1 generations may carry free pages with legacy account data; they are
+# never loaded, reused, kept as "previous" or served, and are garbage-collected.
+MANIFEST_FORMAT = 2
 GENERATION_PATTERN = re.compile(r"^[0-9a-f]{24}$")
 # Logical database names: "main", "download" or a city name.
 NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
@@ -85,7 +99,9 @@ def read_published_versions(main_db_path: Path) -> dict[str, dict[str, Any]]:
 
 
 def generation_id(entries: list[tuple[str, int, str]]) -> str:
-    canonical = json.dumps(sorted(entries), separators=(",", ":"))
+    # The format is part of the id, so a layout change always yields a new
+    # generation that replicas download, never a reused directory.
+    canonical = json.dumps([MANIFEST_FORMAT, sorted(entries)], separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
 
@@ -108,6 +124,10 @@ def read_json(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _current_format(manifest: dict[str, Any] | None) -> bool:
+    return bool(manifest) and manifest.get("format") == MANIFEST_FORMAT
+
+
 def backup_database(source: Path, target: Path) -> None:
     """Copy one database through the SQLite online backup API.
 
@@ -127,6 +147,79 @@ def backup_database(source: Path, target: Path) -> None:
         sidecar = target.with_name(target.name + suffix)
         if sidecar.exists():  # pragma: no cover - backup leaves none behind
             raise SnapshotError("backup_sidecar", f"unexpected {sidecar.name} after backup")
+
+
+def _schema_objects(schema_sql: str) -> frozenset[str]:
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.executescript(schema_sql)
+        return frozenset(
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')"
+            )
+        )
+    finally:
+        connection.close()
+
+
+# What each published file may contain: exactly the objects its static schema
+# creates. New static tables added to the schema are published automatically;
+# anything else found in a staging copy is dropped.
+PUBLISHABLE_OBJECTS = {
+    "main": _schema_objects(MAIN_SCHEMA_SQL),
+    "download": _schema_objects(DOWNLOAD_SCHEMA_SQL),
+    "city": _schema_objects(CITY_SCHEMA_SQL),
+}
+
+
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def sanitize_database(staging: Path, target: Path, allowed: frozenset[str]) -> list[str]:
+    """Rebuild ``staging`` into ``target`` with only ``allowed`` objects.
+
+    Drops every table, view and trigger not in ``allowed`` from the staging
+    copy (never the live database), then ``VACUUM INTO`` writes a fresh file
+    from the remaining live content -- no free pages, so nothing dropped or
+    deleted earlier survives in the bytes. The staging file is removed.
+    Returns the dropped object names (for logging; never their content).
+    """
+    dropped: list[str] = []
+    connection = sqlite3.connect(staging, isolation_level=None)
+    try:
+        connection.execute("PRAGMA foreign_keys = OFF")
+        objects = connection.execute(
+            "SELECT type, name FROM sqlite_master WHERE type IN ('view', 'trigger', 'table')"
+            " ORDER BY CASE type WHEN 'table' THEN 1 ELSE 0 END"
+        ).fetchall()
+        for kind, name in objects:
+            if name in allowed or name.startswith("sqlite_"):
+                continue
+            connection.execute(f"DROP {kind.upper()} IF EXISTS {_quote_identifier(name)}")
+            dropped.append(name)
+        connection.execute("VACUUM INTO ?", (str(target),))
+    finally:
+        connection.close()
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(str(staging) + suffix).unlink(missing_ok=True)
+
+    check = sqlite3.connect(f"file:{target.as_posix()}?mode=ro", uri=True)
+    try:
+        names = {
+            row[0]
+            for row in check.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('view', 'trigger', 'table')"
+            )
+            if not row[0].startswith("sqlite_")
+        }
+        free_pages = check.execute("PRAGMA freelist_count").fetchone()[0]
+    finally:
+        check.close()
+    if names - allowed or free_pages:
+        raise SnapshotError("sanitize_failed", f"{target.name} not reduced to its static schema")
+    return dropped
 
 
 class SnapshotPublisher:
@@ -177,7 +270,7 @@ class SnapshotPublisher:
         if generation not in {pointer.get("generation"), pointer.get("previous")}:
             return None
         manifest = read_json(self._dir / generation / "manifest.json")
-        if not manifest or relative not in {item["file"] for item in manifest.get("files", [])}:
+        if not _current_format(manifest) or relative not in {item["file"] for item in manifest.get("files", [])}:
             return None
         path = self._dir / generation / relative
         return path if path.is_file() else None
@@ -194,7 +287,7 @@ class SnapshotPublisher:
         if not isinstance(generation, str) or not GENERATION_PATTERN.fullmatch(generation):
             return
         manifest = read_json(self._dir / generation / "manifest.json")
-        if manifest and manifest.get("generation") == generation:
+        if _current_format(manifest) and manifest.get("generation") == generation:
             self._publish(manifest)
 
     # -- building --------------------------------------------------------------
@@ -248,7 +341,7 @@ class SnapshotPublisher:
             return generation
 
         existing = read_json(self._dir / generation / "manifest.json")
-        if existing and existing.get("generation") == generation:
+        if _current_format(existing) and existing.get("generation") == generation:
             self._activate(generation, existing)
             return generation
 
@@ -272,8 +365,18 @@ class SnapshotPublisher:
         build_dir = self._dir / f".build-{generation}-{uuid.uuid4().hex[:8]}"
         build_dir.mkdir()
         try:
-            for _name, source, relative, _tables in targets:
-                backup_database(source, build_dir / relative)
+            for name, source, relative, _tables in targets:
+                final = build_dir / relative
+                staging = final.with_name(final.name + ".staging")
+                backup_database(source, staging)
+                kind = name if name in ("main", "download") else "city"
+                dropped = sanitize_database(staging, final, PUBLISHABLE_OBJECTS[kind])
+                if dropped:
+                    LOGGER.warning(
+                        "snapshot excluded non-static objects file=%s objects=%s",
+                        relative,
+                        ",".join(sorted(dropped)),
+                    )
 
             # The copied main database carries the authoritative versions.
             copied_versions = read_published_versions(build_dir / "bus.db")
@@ -334,6 +437,8 @@ class SnapshotPublisher:
         previous = pointer.get("generation")
         if previous == generation:
             previous = pointer.get("previous")
+        if previous and not _current_format(read_json(self._dir / previous / "manifest.json")):
+            previous = None  # an unsanitized generation is never kept as fallback
         atomic_write_json(
             self._dir / "current.json",
             {"generation": generation, "previous": previous, "published_at": int(self._clock())},
