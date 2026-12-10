@@ -18,11 +18,11 @@ violations), exits, or hangs (no probe answer for ``--hang-timeout`` seconds,
 after which the API is killed and restarted). A replica whose primary is down
 still answers ready -- guest mode -- so it stays exposed. Crashed children are
 restarted with exponential backoff; SIGTERM/SIGINT stop the connector first,
-then the API. ``CLOUDFLARED_TUNNEL_TOKEN`` is removed from the API child's
-environment is marked ``YABUS_SUPERVISED=1`` (with an empty token that
-``.env`` cannot refill) so the embedded tunnel in ``app.main`` never starts
-alongside. The supervisor reads the token from the environment or the
-project's ``.env``, environment first, exactly like the API.
+then the API. The API child's environment carries ``YABUS_SUPERVISED=1`` and
+an empty ``CLOUDFLARED_TUNNEL_TOKEN`` (which the API's ``.env`` loader never
+overrides), so the embedded tunnel in ``app.main`` never starts alongside the
+supervised connector. The supervisor itself reads the token from the
+environment or the project's ``.env`` (environment first, exactly like the API).
 
 A JSON status file (``--status-file`` / ``YABUS_SUPERVISOR_STATUS_FILE``) is
 rewritten atomically every cycle; the API reads it for ``/api/v1/service-status``.
