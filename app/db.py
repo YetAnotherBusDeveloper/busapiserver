@@ -448,6 +448,149 @@ CREATE TABLE IF NOT EXISTS replica_analytics_watermarks (
     updated_at   INTEGER NOT NULL,
     PRIMARY KEY (node_id, spool_epoch)
 );
+
+-- Integrations (app/integrations): first-party service clients such as the
+-- Discord bot act for an account only through a link the account approved.
+-- A pending link request is what the bot hands the user; it is single-use and
+-- bound to the external identity that asked for it.
+CREATE TABLE IF NOT EXISTS integration_link_requests (
+    code_hash        TEXT PRIMARY KEY,
+    client_id        TEXT NOT NULL,
+    external_user_id TEXT NOT NULL,
+    external_name    TEXT,
+    created_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL,
+    used_at          INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_integration_link_requests_expires_at
+    ON integration_link_requests(expires_at);
+
+CREATE TABLE IF NOT EXISTS integration_links (
+    id               INTEGER PRIMARY KEY,
+    account_id       INTEGER NOT NULL,
+    client_id        TEXT NOT NULL,
+    external_user_id TEXT NOT NULL,
+    external_name    TEXT,
+    scopes           TEXT NOT NULL,
+    created_at       INTEGER NOT NULL,
+    last_used_at     INTEGER,
+    revoked_at       INTEGER,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_integration_links_active_external
+    ON integration_links(client_id, external_user_id)
+    WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_integration_links_account
+    ON integration_links(account_id);
+
+-- Push registration of a signed-in device. Unlike announcement_push_tokens
+-- (anonymous broadcast), these reach one account's own devices.
+CREATE TABLE IF NOT EXISTS account_device_push (
+    device_id         INTEGER PRIMARY KEY,
+    account_id        INTEGER NOT NULL,
+    token             TEXT NOT NULL,
+    platform          TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE,
+    FOREIGN KEY (device_id) REFERENCES account_devices(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_account_device_push_account
+    ON account_device_push(account_id);
+
+-- A request, made from another client (e.g. Discord), for one of the
+-- account's devices to start trip tracking. Only transit ids travel; the
+-- device reports what it did, never where it is. Status is relayed back to
+-- the requester only while source_link_id (the integration link the request
+-- came through) is still in force.
+CREATE TABLE IF NOT EXISTS trip_requests (
+    id                 TEXT PRIMARY KEY,
+    account_id         INTEGER NOT NULL,
+    target_device_id   INTEGER NOT NULL,
+    routeid            TEXT NOT NULL,
+    pathid             INTEGER NOT NULL,
+    board_stopid       TEXT NOT NULL,
+    dest_stopid        TEXT NOT NULL,
+    details_json       TEXT NOT NULL,
+    status             TEXT NOT NULL,
+    status_reason      TEXT,
+    source_client      TEXT,
+    source_link_id     INTEGER,
+    push_status        TEXT,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    expires_at         INTEGER NOT NULL,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_trip_requests_account
+    ON trip_requests(account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_trip_requests_device_status
+    ON trip_requests(target_device_id, status);
+
+-- Explicit arrival reminders ("tell me when 300 is 5 minutes from my stop"),
+-- evaluated server-side on the primary and delivered to Discord and/or the app.
+-- The Discord channel is bound to one integration link (discord_link_id);
+-- revoking that link removes the channel instead of re-targeting it.
+CREATE TABLE IF NOT EXISTS arrival_reminders (
+    id                  TEXT PRIMARY KEY,
+    account_id          INTEGER NOT NULL,
+    routeid             TEXT NOT NULL,
+    pathid              INTEGER NOT NULL,
+    stopid              TEXT NOT NULL,
+    details_json        TEXT NOT NULL,
+    threshold_minutes   INTEGER NOT NULL,
+    weekdays            TEXT,
+    window_start_minute INTEGER,
+    window_end_minute   INTEGER,
+    once_until          INTEGER,
+    channels            TEXT NOT NULL,
+    discord_link_id     INTEGER,
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    source_client       TEXT,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    last_fired_at       INTEGER,
+    last_occurrence     TEXT,
+    last_status         TEXT,
+    last_status_at      INTEGER,
+    last_delivery_error TEXT,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_arrival_reminders_account
+    ON arrival_reminders(account_id);
+CREATE INDEX IF NOT EXISTS idx_arrival_reminders_enabled
+    ON arrival_reminders(enabled);
+
+-- Outbox of events for a service client (the Discord bot long-polls it).
+-- At-least-once: a polled event is leased, then acked or retried. Every event
+-- is bound to the link it was queued under and is handed out only while that
+-- link still authorizes reaching external_user_id for account_id.
+CREATE TABLE IF NOT EXISTS integration_events (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id        TEXT NOT NULL,
+    external_user_id TEXT NOT NULL,
+    account_id       INTEGER,
+    link_id          INTEGER,
+    kind             TEXT NOT NULL,
+    payload_json     TEXT NOT NULL,
+    dedupe_key       TEXT UNIQUE,
+    created_at       INTEGER NOT NULL,
+    expires_at       INTEGER NOT NULL,
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    lease_until      INTEGER,
+    delivered_at     INTEGER,
+    failed_at        INTEGER,
+    last_error       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_integration_events_pending
+    ON integration_events(client_id, delivered_at, failed_at, id);
 """
 
 DOWNLOAD_SCHEMA_SQL = """
@@ -640,6 +783,7 @@ def init_app_db(db_path: str | Path) -> None:
         connection.executescript(APP_SCHEMA_SQL)
         _migrate_account_devices_add_device_name(connection)
         _migrate_feedback_optional_details(connection)
+        _migrate_integration_link_binding(connection)
         connection.commit()
 
 
@@ -740,6 +884,34 @@ def _migrate_account_devices_add_device_name(connection: sqlite3.Connection) -> 
     }
     if "device_name" not in columns:
         connection.execute("ALTER TABLE account_devices ADD COLUMN device_name TEXT")
+
+
+def _migrate_integration_link_binding(connection: sqlite3.Connection) -> None:
+    """Bind outbound integration work to the link it was created under.
+
+    Databases created by an earlier build of the integration tables lack these
+    columns. Rows from such a build carry no link and are therefore never
+    delivered; they are not re-bound to whatever link exists now. The indexes
+    live here, not in APP_SCHEMA_SQL, because they need the columns first.
+    """
+    for table, column in (
+        ("integration_events", "link_id"),
+        ("arrival_reminders", "discord_link_id"),
+        ("trip_requests", "source_link_id"),
+    ):
+        columns = {
+            row["name"]
+            for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} INTEGER")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_integration_events_link ON integration_events(link_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_arrival_reminders_discord_link"
+        " ON arrival_reminders(discord_link_id)"
+    )
 
 
 def _drop_legacy_inter_tables(connection: sqlite3.Connection) -> None:
