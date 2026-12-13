@@ -28,6 +28,7 @@ SKIP_ANALYTICS_ENDPOINTS = frozenset(
 )
 SKIP_ANALYTICS_PREFIXES = (
     "/info",
+    "/api/v1/account/meetups",
 )
 
 _APP_USER_AGENT_PATTERN = re.compile(

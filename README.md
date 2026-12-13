@@ -545,6 +545,27 @@ TDX 的台中 ETA 曾在 2026-11/12 整整空白約 25 小時，所有台中路�
 </details>
 
 <details>
+<summary><strong>好友會合（選用、預設關閉）</strong></summary>
+
+僅在設定 `MEETUPS_ENABLED=true` 後啟用。以下路徑共用 `/api/v1/account/meetups` 前綴，要求 YABus 登入的 `Authorization: Bearer …`，不接受單靠 Cookie、MCP 授權或配對碼讀取。請使用 HTTPS。時間皆為 Unix 秒，回應禁止快取。
+
+| 方法與路徑 | 操作 |
+| --- | --- |
+| POST `/code` | 產生個人一次性配對碼，限時 5 分鐘，取代前一組。只透過可信任的管道交換，不放進網址。 |
+| POST `/approve` | 傳 `{"code":"對方的配對碼"}`，取得此帳號專用的 `link_id`。兩人都須輸入對方的碼，單向同意 5 分鐘後失效。 |
+| GET 根路徑 | 讀取 `server_time` 與自己的 `contacts`。兩人應先比對同一組 `fingerprint`；它不是密碼。不可用對方的 `link_id`。 |
+| PUT `/share` | 雙方同意後，手動送出 `link_id`、最新的 `revision`、`minutes`（5、15 或 30）及至少一個公車資料庫內的字串識別碼 `route_id`、`stop_id`。同時傳入時須為該路線上的站牌。 |
+| POST `/stop` | 傳 `{"link_id":"…"}` 立即停止本帳號給該好友的分享。遲到的舊版本寫入會收到 409，請重新讀取並由本人決定是否重送。 |
+| POST `/disconnect` | 傳相同格式，移除雙方的同意與分享；再配對後舊連結也不會重新生效。 |
+| POST `/stop-all` | 不需讀取好友名單，一次停止本帳號對所有好友的分享。 |
+
+同意配對不等於開始分享。每個方向只保存一筆快照，沒有自動更新或持續定位；到期以伺服器時間為準。用戶端應在畫面離開、登出、到期或無法重新確認權限時移除資料。服務啟用時每分鐘清理過期配對碼、單向同意與快照。請勿將請求正文、回應、憑證或配對碼寫入代理伺服器日誌。
+
+離線驗證：`python -m unittest test_meetups` 使用臨時 SQLite 與合成帳號，無需正式憑證。
+
+</details>
+
+<details>
 <summary><strong>推播（Push）</strong></summary>
 
 | Method | Path | 說明 |

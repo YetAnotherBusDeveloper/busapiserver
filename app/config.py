@@ -231,6 +231,7 @@ class Settings:
     # Budget for all quarantined (damaged) copies together. A copy that does
     # not fit is not made; collection pauses instead.
     eta_observations_quarantine_max_bytes: int = 1024**3
+    meetups_enabled: bool = False
 
     def __post_init__(self) -> None:
         if self.app_db_path is None:
@@ -378,6 +379,7 @@ class Settings:
             realtime_request_budget_seconds=max(0.1, float(
                 os.getenv("REALTIME_REQUEST_BUDGET_SECONDS", "10")
             )),
+            meetups_enabled=_env_bool(os.getenv("MEETUPS_ENABLED"), False),
             eta_observations_enabled=_env_bool(os.getenv("ETA_OBSERVATIONS_ENABLED"), False),
             eta_observations_db_path=(
                 Path(os.environ["ETA_OBSERVATIONS_DB_PATH"]).resolve()

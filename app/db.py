@@ -424,6 +424,37 @@ CREATE INDEX IF NOT EXISTS idx_account_sync_documents_account
 CREATE INDEX IF NOT EXISTS idx_account_sync_documents_updated_at
     ON account_sync_documents(updated_at DESC);
 
+-- Personal pairing codes and directed, account-scoped consent. Never put
+-- these in the public static route database or in account sync documents.
+CREATE TABLE IF NOT EXISTS meetup_codes (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    digest     BLOB NOT NULL UNIQUE,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_meetup_code_expiry ON meetup_codes(expires_at);
+
+CREATE TABLE IF NOT EXISTS meetup_grants (
+    owner_id      INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    peer_id       INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    link_id       TEXT NOT NULL UNIQUE,
+    pending_until INTEGER,
+    revision      INTEGER NOT NULL DEFAULT 0,
+    route_id      TEXT,
+    stop_id       TEXT,
+    shared_at     INTEGER,
+    expires_at    INTEGER,
+    PRIMARY KEY (owner_id, peer_id),
+    CHECK (owner_id <> peer_id),
+    CHECK ((shared_at IS NULL AND expires_at IS NULL AND route_id IS NULL AND stop_id IS NULL)
+        OR (pending_until IS NULL AND (route_id IS NOT NULL OR stop_id IS NOT NULL)
+            AND shared_at IS NOT NULL AND expires_at IS NOT NULL AND expires_at > shared_at))
+);
+CREATE INDEX IF NOT EXISTS idx_meetup_peer ON meetup_grants(peer_id);
+CREATE INDEX IF NOT EXISTS idx_meetup_pending ON meetup_grants(pending_until)
+    WHERE pending_until IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_meetup_expiry ON meetup_grants(expires_at)
+    WHERE expires_at IS NOT NULL;
+
 -- Change-detection stamps for refresh_database_versions. Lives here rather than
 -- in the static database because the weekly sync replaces that file wholesale.
 CREATE TABLE IF NOT EXISTS database_version_fingerprints (
