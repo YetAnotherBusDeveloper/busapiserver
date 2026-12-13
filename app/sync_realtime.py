@@ -117,6 +117,13 @@ class BusesCacheEntry:
 
 
 @dataclass
+class _ConditionalEtaBatch:
+    expires_at: float
+    missing: set[str]
+    native: set[str]
+
+
+@dataclass
 class _EbusRefresh:
     # Presence means a payload was fetched and adapted, even if it has no ETA.
     captured_at: dict[str, float | None] = field(default_factory=dict)
@@ -1145,7 +1152,7 @@ class RealtimeService:
         self._eta_first_lock = threading.Lock()
         # Used only under Taichung's city refresh lock. Conditional requests
         # must have a matching batch record, not just a persisted validator.
-        self._tdx_missing_routes: OrderedDict[str, tuple[float, set[str]]] = OrderedDict()
+        self._tdx_missing_routes: OrderedDict[str, _ConditionalEtaBatch] = OrderedDict()
         self._ebus_travel_observed_at: dict[str, float] = {}
         self._ebus_travel_lock = threading.Lock()
 
@@ -1592,7 +1599,11 @@ class RealtimeService:
                 except Exception:
                     LOGGER.warning("taichung ebus eta adapt failed routeid=%s", routeid)
                     continue
-                result.captured_at[routeid] = _to_float_or_none(payload.get("_fetched_at"))
+                # A null/missing GraphQL connection is not an authoritative
+                # empty timetable. Only a real edges list can replace an ETA.
+                estimates = payload.get("estimateTimes")
+                if isinstance(estimates, dict) and isinstance(estimates.get("edges"), list):
+                    result.captured_at[routeid] = _to_float_or_none(payload.get("_fetched_at"))
                 if eta_items:
                     items_by_route.setdefault(routeid, []).extend(eta_items)
                     result.covered.add(routeid)
@@ -1616,12 +1627,12 @@ class RealtimeService:
             return None
         now = time.time()
         while self._tdx_missing_routes:
-            key, (expires_at, _) = next(iter(self._tdx_missing_routes.items()))
-            if expires_at > now:
+            key, batch = next(iter(self._tdx_missing_routes.items()))
+            if batch.expires_at > now:
                 break
             self._tdx_missing_routes.pop(key)
         entry = self._tdx_missing_routes.get(resource_key)
-        return entry[1] if entry is not None else None
+        return entry.missing if entry is not None else None
 
     def _remember_tdx_missing(
         self, city: str, resource_key: str, static_routes: dict[str, Any],
@@ -1630,7 +1641,9 @@ class RealtimeService:
         if not self._taichung_fallback_active(city):
             return
         missing = {rid for rid in static_routes if not items_by_route.get(rid)}
-        self._tdx_missing_routes[resource_key] = (time.time() + REALTIME_MAX_AGE_SECONDS, missing)
+        self._tdx_missing_routes[resource_key] = _ConditionalEtaBatch(
+            time.time() + REALTIME_MAX_AGE_SECONDS, missing, static_routes.keys() - missing,
+        )
         self._tdx_missing_routes.move_to_end(resource_key)
         if len(self._tdx_missing_routes) > TAICHUNG_MAX_CONDITIONAL_BATCHES:
             self._tdx_missing_routes.popitem(last=False)
@@ -1672,7 +1685,7 @@ class RealtimeService:
         # A slow primary must not consume the entire deadline before the
         # municipal provider can run. Preserve the regular budget elsewhere.
         remaining = remaining_seconds()
-        if self._taichung_fallback_active(city) and remaining is not None and remaining >= 1.0:
+        if self._taichung_fallback_active(city) and remaining is not None:
             reserve = min(2.0, remaining * 0.3)
             with request_budget(remaining - reserve):
                 return self.client.fetch_estimated_time_of_arrival_batch(
@@ -1715,6 +1728,13 @@ class RealtimeService:
             priority_routeids=(requested_routeid,) if requested_routeid else (),
             on_route_ready=publish if on_route_ready is not None else None,
         )
+        if tdx_outage and result.captured_at:
+            # A later TDX 304 cannot validate the eBus body that replaced its
+            # original ETA. Invalidate every overlapping native batch, not just
+            # the current key: single-route and batch queries share the cache.
+            for key, batch in list(self._tdx_missing_routes.items()):
+                if not batch.native.isdisjoint(result.captured_at):
+                    del self._tdx_missing_routes[key]
         for routeid, static_route in static_routes.items():
             if routeid not in result.captured_at:
                 # Keep the old snapshot on fetch/adaptation failure or when the

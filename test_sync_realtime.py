@@ -866,6 +866,95 @@ class RealtimeBackfillTests(unittest.TestCase):
         self.assertTrue(result["stale"])
         self.assertEqual(result["paths"], before["paths"])
 
+    def test_tdx_recovery_does_not_revalidate_an_outage_snapshot(self) -> None:
+        self._seed_named_taichung_route(308)
+        modified = "Mon, 11 May 2026 01:00:00 GMT"
+        native = [{"SubRouteUID": "TXG307", "Direction": 0, "StopID": "STOP1",
+                   "EstimateTime": 120, "UpdateTime": self._gps_time(time.time())}]
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                service, _ = self._build_services(taichung_client=self._taichung_client())
+                validators = []
+
+                def primary(city, routeids, *, if_modified_since=None):
+                    validators.append(if_modified_since)
+                    if len(validators) == 2:
+                        raise Timeout("TDX offline")
+                    if if_modified_since == modified:
+                        return TDXJSONResponse(None, 304, modified)
+                    return TDXJSONResponse(native, 200, modified)
+
+                app = FastAPI()
+                app.state.realtime_service = service
+                app.include_router(routes.router)
+                with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                                  side_effect=primary), TestClient(app) as client:
+                    def refresh(ids=None):
+                        if "TXG307" in service._cache:
+                            service._cache["TXG307"].expires_at = 0
+                        response = client.get(f"/api/v1/batchroutes/{ids}/realtime" if ids
+                                              else "/api/v1/routes/TXG307/realtime")
+                        self.assertEqual(response.status_code, 200)
+                        snapshot = response.json()["routes"]["TXG307"] if ids else response.json()
+                        return snapshot["paths"][0]["stops"][0]["etas"][0]["source"]
+
+                    self.assertEqual(refresh(), "tdx")
+                    self.assertEqual(refresh("TXG307,TXG308" if overlap else None), "taichung_ebus")
+                    # TDX has not changed, but its old body is no longer cached.
+                    self.assertEqual(refresh("TXG307" if overlap else None), "tdx")
+                    self.assertEqual(refresh("TXG307" if overlap else None), "tdx")
+                    self.assertEqual(validators[-2:], [None, modified])
+
+    def test_taichung_outage_distinguishes_unavailable_and_empty_estimates(self) -> None:
+        municipal = self._taichung_client()
+        service, _ = self._build_services(taichung_client=municipal)
+        first = service.get_snapshot("TXG307")
+        fetched_at = service._cache["TXG307"].fetched_at
+        with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                          side_effect=Timeout("TDX offline")):
+            for estimates in (None, {"edges": None}):
+                with self.subTest(estimates=estimates):
+                    municipal.payload_by_xno[307]["estimateTimes"] = estimates
+                    snapshot = service.get_snapshot("TXG307", force_refresh=True)
+                    self.assertTrue(snapshot["stale"])
+                    self.assertEqual(snapshot["paths"], first["paths"])
+                    self.assertEqual(service._cache["TXG307"].fetched_at, fetched_at)
+
+            municipal.payload_by_xno[307]["estimateTimes"] = {"edges": []}
+            service._cache["TXG307"].expires_at = 0
+            snapshot = service.get_batch_snapshots(["TXG307"])["TXG307"]
+            self.assertFalse(snapshot["stale"])
+            self.assertEqual(snapshot["paths"][0]["stops"], [])
+
+    def test_subsecond_budget_leaves_time_for_taichung_only(self) -> None:
+        self._seed_route("NWT307")
+        object.__setattr__(self.settings, "realtime_request_budget_seconds", 0.5)
+        municipal = self._taichung_client()
+        service, _ = self._build_services(taichung_client=municipal)
+        clock = [100.0]
+        budgets = {}
+        fetch = municipal.fetch_route_payloads
+
+        def primary(city, *args, **kwargs):
+            budgets[city] = remaining_seconds()
+            if city == "Taichung":
+                clock[0] += budgets[city] + 0.001
+            raise Timeout("TDX offline")
+
+        def fallback(xnos):
+            budgets["ebus"] = remaining_seconds()
+            return fetch(xnos)
+
+        with patch("app.request_budget.time.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(self.client, "fetch_estimated_time_of_arrival_batch", side_effect=primary), \
+                patch.object(municipal, "fetch_route_payloads", side_effect=fallback):
+            snapshots = service.get_batch_snapshots(["NWT307", "TXG307"])
+        self.assertEqual(set(snapshots), {"TXG307"})
+        self.assertEqual(municipal.requested_xnos, [[307]])
+        self.assertAlmostEqual(budgets["NewTaipei"], 0.5)
+        self.assertGreater(budgets["ebus"], 0)
+        self.assertLessEqual(budgets["Taichung"] + budgets["ebus"], 0.5)
+
     def test_taichung_ebus_fallback_does_not_override_native_tdx_eta(self) -> None:
         routeid = "TXG307"
         self.client.eta_payload_by_route[routeid] = [{
