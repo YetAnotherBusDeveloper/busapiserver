@@ -340,7 +340,7 @@ async def lifespan(app: FastAPI):
     integration_engine = (
         IntegrationEngine(
             settings,
-            lambda routeid: realtime_service.get_snapshot(routeid, prefer_cached=True),
+            batch_snapshot_provider=realtime_service.get_batch_snapshots,
         )
         if cluster.is_app_data_authority and settings.reminder_engine_enabled
         else None

@@ -10,11 +10,13 @@ no network access.
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -26,12 +28,15 @@ from app.db import get_connection, init_app_db, init_db
 from app.integrations import push as push_module
 from app.integrations.common import install_error_handler
 from app.integrations.devices import FOREGROUND_TRIP_TTL_SECONDS
+from app.integrations.engine import IntegrationEngine
 from app.integrations.events import ack_events, lease_events
 from app.integrations.reminders import TAIPEI, estimate_for_stop, evaluate_reminders
 from app.integrations.service_auth import hash_service_token
 from app.integrations.transit import app_route_key, app_route_path, app_stop_id
 from app.integrations.trips import expire_trip_requests
 from app.rate_limit import request_rate_limit_key, reset_rate_limit_state
+from app.sync_realtime import RealtimeService
+from app.tdx_client import TDXJSONResponse
 from test_account_sync_api import _settings
 
 SERVICE_TOKEN = "test-service-token-0123456789"
@@ -39,16 +44,16 @@ ALICE_DISCORD = "111111111111111111"
 MALLORY_DISCORD = "222222222222222222"
 
 
-def _seed_route(db_path: Path) -> None:
+def _seed_route(db_path: Path, routeid: str = "TPE307") -> None:
     with get_connection(db_path) as connection:
-        connection.execute("INSERT INTO routes (routeid, name) VALUES ('TPE307', '307')")
+        connection.execute("INSERT INTO routes (routeid, name) VALUES (?, ?)", (routeid, routeid[3:]))
         connection.execute(
-            "INSERT INTO paths (routeid, pathid, name) VALUES ('TPE307', 0, '往撫遠街')"
+            "INSERT INTO paths (routeid, pathid, name) VALUES (?, 0, '往撫遠街')", (routeid,)
         )
         for seq, stopid, name in ((1, "1001", "板橋前站"), (2, "1002", "新月橋"), (3, "1003", "西門"), (4, "1004", "撫遠街")):
             connection.execute(
                 "INSERT INTO stops (routeid, pathid, seq, stopid, name, lat, lon) VALUES (?, 0, ?, ?, ?, 25.0, 121.5)",
-                ("TPE307", seq, stopid, name),
+                (routeid, seq, stopid, name),
             )
         connection.commit()
 
@@ -713,6 +718,106 @@ class ReminderTests(IntegrationApiTestBase):
         tuesday = monday_0800 + 86400
         result = evaluate_reminders(self.settings, provider_for(self.snapshot(tuesday, 60)), now=tuesday)
         self.assertEqual(result.fired, 1)
+
+    def test_failed_refresh_cannot_fire_an_arrival_by_counting_down_an_old_eta(self) -> None:
+        self.create(threshold_minutes=1)
+        now = self.at("2026-12-07T08:00:00")
+        # The cache kept an ETA of 75 on a failed refresh. Counting down
+        # another 20 seconds would turn it into a false one-minute alert.
+        old = dict(self.snapshot(now - 20, 75, age=0), stale=True)
+        result = evaluate_reminders(self.settings, lambda _: old, now=now)
+        self.assertEqual(result.fired, 0)
+        self.assertEqual(self.sent_messages, [])
+        self.assertEqual(lease_events(self.settings, client_id="discord-bot"), [])
+        reminder = self.client.get("/api/v1/account/reminders", headers=self.bot(ALICE_DISCORD)).json()["reminders"][0]
+        self.assertEqual((reminder["last_status"], reminder["last_fired_at"]), ("no_realtime", None))
+
+        fresh = dict(self.snapshot(now + 30, 55), stale=False)
+        for offset, expected in ((30, 1), (35, 0)):
+            result = evaluate_reminders(self.settings, lambda _: fresh, now=now + offset)
+            self.assertEqual(result.fired, expected)
+        events = lease_events(self.settings, client_id="discord-bot")
+        self.assertEqual([event["payload"]["eta_seconds"] for event in events], [55])
+        self.assertEqual(len(self.sent_messages), 1)
+
+    def test_stop_observation_and_countdown_reference_have_independent_freshness_limits(self) -> None:
+        now = self.at("2026-12-07T08:00:00")
+        for age, reference_age, expected in (
+            (90, 5, 55), (91, 5, None), (-16, 0, None), (5, 91, None), (5, -16, None),
+        ):
+            with self.subTest(age=age, reference_age=reference_age):
+                snapshot = self.snapshot(now, 60, age=age)
+                snapshot["paths"][0]["stops"][0]["eta_reference_at"] = now - reference_age
+                result = estimate_for_stop(snapshot, pathid=0, stopid="1002", now=now)
+                self.assertEqual(result.status, "no_realtime" if expected is None else "eta")
+                self.assertEqual(result.seconds, expected)
+
+        # A different stop's recent timestamp cannot validate this one.
+        snapshot = self.snapshot(now, 30)
+        snapshot["updated_at"] = now
+        del snapshot["paths"][0]["stops"][0]["updated_at"]
+        self.assertEqual(estimate_for_stop(snapshot, pathid=0, stopid="1002", now=now).status, "no_realtime")
+
+    def test_reminder_ticks_share_city_refresh_and_respect_failed_refresh_cooldown(self) -> None:
+        settings = replace(self.settings, tdx_cities=("Taipei",), realtime_cache_ttl=15)
+        _seed_route(settings.db_path, "TPE308")
+        routes = ["TPE307", "TPE308"]
+        for routeid in routes:
+            self.assertEqual(self.create(routeid=routeid, threshold_minutes=1).status_code, 201)
+        self.assertEqual(self.client.put(
+            "/api/v1/account/devices/current/push", headers=self.device(self.bob),
+            json={"token": "fcm-bob", "platform": "android", "capabilities": {"notifications": True}},
+        ).status_code, 200)
+        self.assertEqual(self.client.post(
+            "/api/v1/account/reminders", headers=self.device(self.bob),
+            json={
+                "routeid": "TPE307", "pathid": 0, "stopid": "1002", "threshold_minutes": 1,
+                "schedule": {"weekdays": [1], "start": "07:30", "end": "08:30"}, "channels": ["app"],
+            },
+        ).status_code, 201)
+
+        start = self.at("2026-12-07T08:00:00")
+
+        def response(offset, eta):
+            return TDXJSONResponse(payload=[
+                {"SubRouteUID": routeid, "Direction": 0, "StopID": "1002", "EstimateTime": eta,
+                 "UpdateTime": datetime.fromtimestamp(start + offset, TAIPEI).isoformat()}
+                for routeid in routes
+            ], status_code=200, last_modified=None)
+
+        client = Mock()
+        fetch = client.fetch_estimated_time_of_arrival_batch
+        fetch.side_effect = [response(0, 75), TimeoutError("offline"), response(60, 55)]
+        vehicles = client.fetch_realtime_by_frequency_batch
+        vehicles.return_value = TDXJSONResponse(payload=[], status_code=200, last_modified=None)
+        service = RealtimeService(settings, client)
+        engine = IntegrationEngine(settings, batch_snapshot_provider=service.get_batch_snapshots)
+
+        def tick(offset):
+            with (
+                patch("app.integrations.reminders.now_seconds", return_value=start + offset),
+                patch("app.sync_realtime.time", wraps=time) as clock,
+            ):
+                clock.time.return_value = start + offset
+                engine.tick()
+
+        tick(0)
+        tick(5)  # A valid cache hit must not refresh.
+        self.assertEqual((fetch.call_count, vehicles.call_count), (1, 1))
+        tick(30)  # The failed refresh retained both old ETAs, now below the threshold.
+        tick(35)  # Still in the failed refresh's cache TTL.
+        self.assertEqual((fetch.call_count, vehicles.call_count), (2, 1))
+        self.assertEqual(self.sent_messages, [])
+        self.assertEqual(lease_events(settings, client_id="discord-bot"), [])
+        tick(60)  # New observations for both routes, in one request.
+        tick(90)  # No unfired occurrences left to fetch.
+        self.assertEqual((fetch.call_count, vehicles.call_count), (3, 2))
+        for call in fetch.call_args_list:
+            self.assertEqual(call.args, ("Taipei", routes))
+        self.assertCountEqual([m["token"] for m in self.sent_messages], ["fcm-alice", "fcm-alice", "fcm-bob"])
+        events = lease_events(settings, client_id="discord-bot")
+        self.assertCountEqual([e["payload"]["routeid"] for e in events], routes)
+        self.assertEqual([e["payload"]["eta_seconds"] for e in events], [55, 55])
 
     def test_once_reminder_fires_then_disables_or_expires(self) -> None:
         fired_id = self.create(schedule={"once_minutes": 30}).json()["reminder_id"]

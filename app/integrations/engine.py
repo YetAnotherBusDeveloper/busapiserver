@@ -3,19 +3,19 @@
 Started only where ``ClusterRuntime.is_app_data_authority`` is true (the
 primary): it reads and writes app.db, and a second copy on a replica would
 double-deliver. It reads realtime data through the same ``RealtimeService``
-the API uses (``prefer_cached``), so reminders add no TDX requests for routes
-someone is already looking at and at most one refresh per city otherwise.
+the API uses. Batch only due routes, reusing the cache and city refresh locks.
+The display-only ``prefer_cached`` path can return a stale preview every tick
+when the engine interval is longer than the cache TTL.
 """
 
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable
 
 from app.config import Settings
 from app.logging_utils import get_logger
 
-from .reminders import evaluate_reminders
+from .reminders import BatchSnapshotProvider, SnapshotProvider, evaluate_reminders
 from .trips import expire_trip_requests
 
 LOGGER = get_logger("integrations.engine")
@@ -25,19 +25,23 @@ class IntegrationEngine:
     def __init__(
         self,
         settings: Settings,
-        snapshot_provider: Callable[[str], dict[str, Any]],
+        snapshot_provider: SnapshotProvider | None = None,
         *,
+        batch_snapshot_provider: BatchSnapshotProvider | None = None,
         interval_seconds: float | None = None,
     ) -> None:
         self.settings = settings
         self.snapshot_provider = snapshot_provider
+        self.batch_snapshot_provider = batch_snapshot_provider
         self.interval_seconds = max(5.0, interval_seconds or settings.reminder_engine_interval_seconds)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def tick(self) -> None:
         try:
-            result = evaluate_reminders(self.settings, self.snapshot_provider)
+            result = evaluate_reminders(
+                self.settings, self.snapshot_provider, batch_snapshot_provider=self.batch_snapshot_provider,
+            )
             if result.fired or result.expired:
                 LOGGER.info(
                     "reminders evaluated=%s fired=%s expired=%s",

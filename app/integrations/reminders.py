@@ -34,6 +34,7 @@ from typing import Any, Callable
 from app.config import Settings
 from app.db import get_connection
 from app.logging_utils import get_logger
+from app.sync_realtime import REALTIME_MAX_AGE_SECONDS
 
 from .actors import AccountActor
 from .common import IntegrationError, dumps, loads_object, new_public_id, now_seconds
@@ -57,12 +58,11 @@ MAX_REMINDERS_PER_ACCOUNT = 20
 MAX_ONCE_MINUTES = 180
 MIN_THRESHOLD_MINUTES = 1
 MAX_THRESHOLD_MINUTES = 30
-# An estimate older than this is not evidence of anything.
-FRESH_SECONDS = 180
 _EVENT_TTL_SECONDS = 600
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 SnapshotProvider = Callable[[str], dict[str, Any]]
+BatchSnapshotProvider = Callable[[list[str]], dict[str, dict[str, Any]]]
 
 
 def _parse_hhmm(value: Any, field: str) -> int:
@@ -381,9 +381,20 @@ class StopEstimate:
     message: str | None = None
 
 
+def _recent_age(timestamp: Any, now: int) -> int | None:
+    """Use the realtime service's observation lifetime and clock-skew allowance."""
+    try:
+        age = now - int(timestamp)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return max(0, age) if -15 <= age <= REALTIME_MAX_AGE_SECONDS else None
+
+
 def estimate_for_stop(snapshot: dict[str, Any] | None, *, pathid: int, stopid: str, now: int) -> StopEstimate:
     """The soonest fresh arrival estimate for one stop of a realtime snapshot."""
-    if not snapshot:
+    # A failed refresh can retain a displayable ETA and extend the cache TTL.
+    # That is not a successful observation, even if its source is recent.
+    if not snapshot or snapshot.get("stale"):
         return StopEstimate("no_realtime")
     bucket = None
     for path in snapshot.get("paths") or []:
@@ -396,14 +407,10 @@ def estimate_for_stop(snapshot: dict[str, Any] | None, *, pathid: int, stopid: s
     if bucket is None:
         return StopEstimate("no_realtime")
 
+    # Route-wide updated_at may belong to a different stop or be the time
+    # the snapshot was assembled. Do not promote an undated stop to fresh.
     updated_at = bucket.get("updated_at")
-    if updated_at is None:
-        updated_at = snapshot.get("updated_at")
-    try:
-        age = max(0, now - int(updated_at)) if updated_at is not None else None
-    except (TypeError, ValueError):
-        age = None
-    if age is None or age > FRESH_SECONDS:
+    if _recent_age(updated_at, now) is None:
         return StopEstimate("no_realtime")
 
     candidates: list[int] = []
@@ -417,11 +424,10 @@ def estimate_for_stop(snapshot: dict[str, Any] | None, *, pathid: int, stopid: s
         # The realtime service already adjusts ETAs to ``eta_reference_at``
         # (when the snapshot was built); ``updated_at`` is the upstream source
         # time and only decides freshness. Count down from the reference.
-        reference = bucket.get("eta_reference_at") or snapshot.get("eta_reference_at") or updated_at
-        try:
-            elapsed = max(0, now - int(reference))
-        except (TypeError, ValueError):
-            elapsed = age
+        reference = bucket.get("eta_reference_at", snapshot.get("eta_reference_at", updated_at))
+        elapsed = _recent_age(reference, now)
+        if elapsed is None:
+            return StopEstimate("no_realtime")
         return StopEstimate("eta", seconds=max(0, min(candidates) - elapsed))
     message = f"{bucket.get('message') or ''}".strip()
     if message:
@@ -498,10 +504,13 @@ class EvaluationResult:
 
 def evaluate_reminders(
     settings: Settings,
-    snapshot_provider: SnapshotProvider,
+    snapshot_provider: SnapshotProvider | None = None,
     *,
+    batch_snapshot_provider: BatchSnapshotProvider | None = None,
     now: int | None = None,
 ) -> EvaluationResult:
+    if (snapshot_provider is None) == (batch_snapshot_provider is None):
+        raise TypeError("Provide exactly one reminder snapshot provider")
     now = now_seconds() if now is None else now
     local_now = datetime.fromtimestamp(now, TAIPEI)
     result = EvaluationResult()
@@ -519,20 +528,27 @@ def evaluate_reminders(
             continue
         due.append((row, key))
 
-    snapshots: dict[str, dict[str, Any] | None] = {}
+    snapshots: dict[str, dict[str, Any]] = {}
+    routeids = list(dict.fromkeys(row["routeid"] for row, _ in due))
+    if routeids and batch_snapshot_provider is not None:
+        try:
+            snapshots = batch_snapshot_provider(routeids)
+        except Exception as exc:
+            # Do not retry a failed batch once per reminder.
+            LOGGER.warning("reminder batch snapshot failed: %s", exc)
+    elif snapshot_provider is not None:
+        for routeid in routeids:
+            try:
+                snapshots[routeid] = snapshot_provider(routeid)
+            except Exception as exc:
+                LOGGER.warning("reminder snapshot failed routeid=%s: %s", routeid, exc)
+
     fires: list[tuple[sqlite3.Row, str, StopEstimate]] = []
     status_updates: list[tuple[str, str]] = []
     for row, key in due:
         result.evaluated += 1
-        routeid = row["routeid"]
-        if routeid not in snapshots:
-            try:
-                snapshots[routeid] = snapshot_provider(routeid)
-            except Exception as exc:  # upstream trouble is a status, not a crash
-                LOGGER.warning("reminder snapshot failed routeid=%s: %s", routeid, exc)
-                snapshots[routeid] = None
         estimate = estimate_for_stop(
-            snapshots[routeid], pathid=int(row["pathid"]), stopid=row["stopid"], now=now
+            snapshots.get(row["routeid"]), pathid=int(row["pathid"]), stopid=row["stopid"], now=now
         )
         if estimate.status == "eta" and estimate.seconds is not None and estimate.seconds <= int(row["threshold_minutes"]) * 60:
             fires.append((row, key, estimate))
