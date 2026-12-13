@@ -15,6 +15,7 @@ import requests
 
 from app.config import Settings
 from app.db import get_connection
+from app.meetups import forget_account as forget_meetups
 
 
 AuthProvider = Literal["discord", "google"]
@@ -1080,6 +1081,9 @@ def confirm_account_merge(
                 "UPDATE auth_pending_account_merges SET consumed_at = ? WHERE token_hash = ?",
                 (now, _sha256(merge_token)),
             )
+            # The source's grants cascade on deletion. Clear both directions
+            # on the target too, before the merged identity can see them.
+            forget_meetups(connection, target_account_id)
             connection.execute("DELETE FROM accounts WHERE id = ?", (source_account_id,))
             connection.commit()
         except Exception:

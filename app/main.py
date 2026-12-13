@@ -21,6 +21,7 @@ from app.api.account_sync import router as account_sync_router
 from app.api.auth import router as auth_router
 from app.api.feedback import router as feedback_router
 from app.api.legal import router as legal_router
+from app.api.meetups import router as meetups_router
 from app.api.push import router as push_router
 from app.api.routes import WEB_ROOT, router
 from app.api.metro import router as metro_router
@@ -39,6 +40,7 @@ from app.db import (
     refresh_database_versions,
 )
 from app.logging_utils import get_logger, setup_logging, shutdown_logging
+from app.meetups import expire_meetups
 from app.ntpc_opendata import NtpcOpenDataClient
 from app.taichung_ebus import TaichungEbusClient
 from app.request_analytics import AnalyticsWriter, should_record_analytics
@@ -197,12 +199,23 @@ def _record_request_analytics_safe(request: Request, path: str, status_code: int
         )
 
 
+async def _sweep_meetups(settings) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(expire_meetups, settings)
+        except Exception:
+            LOGGER.exception("meetup expiry cleanup failed")
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
     log_dir = setup_logging(settings.project_dir)
     init_db(settings.db_path)
     init_app_db(settings.app_db_path)
+    if not settings.meetups_enabled:
+        expire_meetups(settings)
     # One-time migration for deployments that stored application data in the
     # static database. Moves auth/analytics/announcement/feedback/sync rows into
     # the dedicated application database and drops the legacy tables.
@@ -268,12 +281,17 @@ async def lifespan(app: FastAPI):
         app.state.tunnel_task = asyncio.create_task(_start_tunnel(app, tunnel_token))
 
     scheduler_thread.start()
+    meetup_cleanup = asyncio.create_task(_sweep_meetups(settings)) if settings.meetups_enabled else None
 
     try:
         async with mcp_lifespan():
             yield
     finally:
         scheduler_stop_event.set()
+        if meetup_cleanup is not None:
+            meetup_cleanup.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await meetup_cleanup
         await asyncio.to_thread(analytics_writer.close)
         if eta_observations is not None:
             await asyncio.to_thread(eta_observations.close)
@@ -383,6 +401,7 @@ app.include_router(announcements_router)
 app.include_router(account_sync_router)
 app.include_router(feedback_router)
 app.include_router(legal_router)
+app.include_router(meetups_router)
 app.include_router(push_router)
 app.include_router(router)
 app.include_router(city_buses_router)
