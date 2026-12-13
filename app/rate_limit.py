@@ -129,10 +129,37 @@ def request_rate_limit_key(request: Request) -> str:
     pool them together. Endpoints that need a bucket of their own (a polling
     map, say) reuse this key with a different bucket name.
     """
+    service_key = _service_rate_limit_key(request)
+    if service_key is not None:
+        return service_key
     principal = _authenticate_request(request)
     if principal is None:
         return f"ip:{_get_client_ip(request)}"
     return f"user:{principal.account_id}"
+
+
+def _service_rate_limit_key(request: Request) -> str | None:
+    """A first-party service (the Discord bot) serves many people from one
+    address; budget it per person it acts for instead of pooling everyone
+    behind its IP. Only a valid service token earns this (config-only check,
+    so replicas can do it without the primary)."""
+    from app.integrations.service_auth import (
+        DISCORD_USER_HEADER,
+        SERVICE_TOKEN_HEADER,
+        authenticate_service_token,
+    )
+
+    token = request.headers.get(SERVICE_TOKEN_HEADER)
+    if not token:
+        return None
+    settings = getattr(request.app.state, "settings", None) or get_settings()
+    client_id = authenticate_service_token(settings, token)
+    if client_id is None:
+        return None
+    acting = (request.headers.get(DISCORD_USER_HEADER) or "").strip()
+    if not acting.isdigit() or len(acting) > 21:
+        acting = "-"
+    return f"svc:{client_id}:{acting}"
 
 
 def enforce_rate_limit(request: Request) -> None:

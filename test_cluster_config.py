@@ -63,6 +63,12 @@ class RouteRegistryTests(unittest.TestCase):
             "/account", "/admin/user_manage", "/mcp", "/token", "/authorize", "/register", "/revoke",
             "/oauth/consent", "/oauth/login/discord", "/.well-known/oauth-authorization-server",
             "/.well-known/oauth-protected-resource/mcp",
+            # Discord bot integration (service clients + per-account APIs)
+            "/api/v1/integrations/discord/link-requests", "/api/v1/integrations/discord/events",
+            "/api/v1/integrations/discord/events/ack", "/api/v1/account/integrations/links/3",
+            "/api/v1/account/favorites", "/api/v1/account/devices/targets",
+            "/api/v1/account/devices/current/push", "/api/v1/account/trip-requests/tr_x/status",
+            "/api/v1/account/reminders/5",
         ):
             self.assertIs(routing.classify(path, "GET"), routing.Policy.PRIMARY, path)
 

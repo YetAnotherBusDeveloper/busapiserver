@@ -308,6 +308,15 @@
       </section>
     </div>
 
+    <section class="m3-card" id="integrationCard">
+      <h2 class="m3-card-title md-typescale-title-medium">
+        <md-icon>smart_toy</md-icon>
+        Discord Bot 連結
+      </h2>
+      <div id="integrationApproval"></div>
+      <div id="integrationLinks" style="display: flex; flex-direction: column;"></div>
+    </section>
+
     <div class="grid-2">
       <section class="m3-card">
         <h2 class="m3-card-title md-typescale-title-medium">
@@ -344,12 +353,16 @@
     const STORAGE_KEYS = Object.freeze({
       authSession: "yabus_auth_session",
       deviceKey: "yabus_device_key",
+      // Same key as auth.html: a /link code survives the sign-in redirect.
+      pendingDiscordLink: "yabus_pending_discord_link",
     });
 
     const state = {
       session: readSession() || restoreSessionFromCookie(),
       account: null,
       devices: [],
+      integrationLinks: [],
+      linkPreview: null,
       notice: null,
       mergePreview: null,
       busy: false,
@@ -490,7 +503,10 @@
           }
         }
         const message = payload && payload.detail ? payload.detail : `HTTP ${response.status}`;
-        throw new Error(message);
+        const error = new Error(message);
+        error.status = response.status;
+        error.code = payload && payload.code ? payload.code : "";
+        throw error;
       }
       return payload;
     }
@@ -529,6 +545,15 @@
 
     async function handleFragmentState() {
       const params = parseFragment();
+      const discordLinkCode = params.get("discord_link");
+      if (discordLinkCode) {
+        sessionStorage.setItem(STORAGE_KEYS.pendingDiscordLink, discordLinkCode);
+      }
+      await handleAuthFragment(params);
+      await loadPendingDiscordLink();
+    }
+
+    async function handleAuthFragment(params) {
       const error = params.get("error");
       if (error) {
         setNotice("error", "流程沒有完成", error);
@@ -566,12 +591,15 @@
 
       setBusy(true);
       try {
-        const [account, devices] = await Promise.all([
+        const [account, devices, links] = await Promise.all([
           requestJson("/api/v1/auth/me", { headers: authHeaders() }),
           requestJson("/api/v1/auth/devices", { headers: authHeaders() }),
+          // Optional: an older server without integrations must not break the page.
+          requestJson("/api/v1/account/integrations/links", { headers: authHeaders() }).catch(() => ({ links: [] })),
         ]);
         state.account = account;
         state.devices = devices.devices || [];
+        state.integrationLinks = links.links || [];
       } catch (error) {
         state.account = null;
         state.devices = [];
@@ -637,6 +665,92 @@
         await refreshData();
       } catch (error) {
         setNotice("error", "無法完成合併", error.message || String(error));
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    const LINK_ERROR_MESSAGES = Object.freeze({
+      link_code_invalid: "連結代碼無效或已使用過，請在 Discord 重新執行 /yabus link。",
+      link_code_expired: "連結代碼已過期，請在 Discord 重新執行 /yabus link。",
+      discord_identity_mismatch: "請先用執行 /yabus link 的同一個 Discord 帳號連結到這個 YABus 帳號。",
+    });
+
+    function linkErrorMessage(error) {
+      return LINK_ERROR_MESSAGES[error.code] || error.message || String(error);
+    }
+
+    async function loadPendingDiscordLink() {
+      const code = sessionStorage.getItem(STORAGE_KEYS.pendingDiscordLink);
+      if (!code || !state.session || !state.session.token) {
+        state.linkPreview = null;
+        renderIntegrations();
+        return;
+      }
+      setBusy(true);
+      try {
+        const preview = await requestJson("/api/v1/account/integrations/link-requests/preview", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({ code }),
+        });
+        state.linkPreview = { ...preview, code };
+      } catch (error) {
+        sessionStorage.removeItem(STORAGE_KEYS.pendingDiscordLink);
+        state.linkPreview = null;
+        setNotice("error", "無法讀取 Discord 連結要求", linkErrorMessage(error));
+      } finally {
+        setBusy(false);
+        renderIntegrations();
+      }
+    }
+
+    function dismissDiscordLink() {
+      sessionStorage.removeItem(STORAGE_KEYS.pendingDiscordLink);
+      state.linkPreview = null;
+      renderIntegrations();
+    }
+
+    async function approveDiscordLink() {
+      if (!state.linkPreview) {
+        return;
+      }
+      setBusy(true);
+      try {
+        await requestJson("/api/v1/account/integrations/link-requests/approve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...authHeaders() },
+          body: JSON.stringify({ code: state.linkPreview.code }),
+        });
+        const name = state.linkPreview.discord_name || state.linkPreview.discord_user_id;
+        dismissDiscordLink();
+        setNotice("success", "Discord Bot 已連結", `${name} 現在可以在 Discord 使用你的 YABus 收藏、提醒與乘車追蹤。`);
+        await refreshData();
+      } catch (error) {
+        if (error.code === "link_code_invalid" || error.code === "link_code_expired") {
+          dismissDiscordLink();
+        }
+        setNotice("error", "無法完成 Discord Bot 連結", linkErrorMessage(error));
+      } finally {
+        setBusy(false);
+        renderIntegrations();
+      }
+    }
+
+    async function revokeIntegrationLink(linkId) {
+      if (!confirm("確定要取消這個 Discord Bot 連結嗎？提醒與乘車追蹤狀態會停止送到 Discord，尚未送出的 Discord 通知也會取消；只送 Discord 的提醒會停用，App 推播不受影響。之後重新連結也不會恢復這些通知。")) {
+        return;
+      }
+      setBusy(true);
+      try {
+        await requestJson(`/api/v1/account/integrations/links/${encodeURIComponent(linkId)}`, {
+          method: "DELETE",
+          headers: authHeaders(),
+        });
+        setNotice("success", "已取消連結", "Discord Bot 已無法再存取這個帳號。");
+        await refreshData();
+      } catch (error) {
+        setNotice("error", "無法取消連結", error.message || String(error));
       } finally {
         setBusy(false);
       }
@@ -853,6 +967,87 @@
       `;
     }
 
+    function renderIntegrations() {
+      const approvalRoot = document.getElementById("integrationApproval");
+      const listRoot = document.getElementById("integrationLinks");
+      const preview = state.linkPreview;
+      if (!preview) {
+        approvalRoot.innerHTML = "";
+      } else {
+        const identities = state.account && Array.isArray(state.account.identities) ? state.account.identities : [];
+        const hasOtherDiscord = identities.some((identity) => identity.provider === "discord");
+        const who = `${escapeHtml(preview.discord_name || "Discord 使用者")} <span class="mono">(${escapeHtml(preview.discord_user_id)})</span>`;
+        let action;
+        if (preview.identity_matches) {
+          action = `
+            <div style="display: flex; gap: 12px; flex-wrap: wrap;">
+              <md-filled-button id="approveDiscordLinkButton">允許連結</md-filled-button>
+              <md-text-button id="dismissDiscordLinkButton">取消</md-text-button>
+            </div>`;
+        } else if (hasOtherDiscord) {
+          action = `
+            <p style="color: var(--md-sys-color-error);">這個 YABus 帳號連結的是另一個 Discord 帳號。請登入連結了 ${who} 的 YABus 帳號後再開啟連結。</p>
+            <md-text-button id="dismissDiscordLinkButton">取消</md-text-button>`;
+        } else {
+          action = `
+            <p>為了確認是你本人，請先把 ${who} 連結到這個 YABus 帳號，完成後會回到這裡繼續。</p>
+            <div style="display: flex; gap: 12px; flex-wrap: wrap;">
+              <md-filled-button id="linkDiscordForBotButton">先連結 Discord</md-filled-button>
+              <md-text-button id="dismissDiscordLinkButton">取消</md-text-button>
+            </div>`;
+        }
+        approvalRoot.innerHTML = `
+          <div class="notice-banner tone-info" style="display: block; margin-bottom: 16px;">
+            <strong style="display: block; margin-bottom: 8px;">YABus Discord Bot 想要連結 ${who}</strong>
+            ${preview.linked_elsewhere ? '<p style="margin-bottom: 8px;">這個 Discord 帳號目前連結到另一個 YABus 帳號，允許後會改成連到這個帳號；原帳號送往 Discord 的提醒與尚未送出的通知會停止。</p>' : ""}
+            ${preview.already_linked_here ? '<p style="margin-bottom: 8px;">這個 Discord 帳號已經連結到這個帳號，允許後會沿用現有連結，提醒設定不變。</p>' : ""}
+            <p style="margin-bottom: 4px;">允許後，Bot 可以：</p>
+            <ul style="margin: 0 0 12px 20px; padding: 0;">
+              ${(preview.scopes || []).map((scope) => `<li>${escapeHtml(scope.description)}</li>`).join("")}
+            </ul>
+            <p style="margin-bottom: 12px; font-size: 0.9em;">Bot 不會取得你的位置，也不會保存你的收藏；你可以隨時在這裡取消連結。代碼到期：${escapeHtml(formatTime(preview.expires_at))}</p>
+            ${action}
+          </div>`;
+        const approveButton = document.getElementById("approveDiscordLinkButton");
+        if (approveButton) {
+          approveButton.disabled = state.busy;
+          approveButton.addEventListener("click", approveDiscordLink);
+        }
+        const linkButton = document.getElementById("linkDiscordForBotButton");
+        if (linkButton) {
+          linkButton.disabled = state.busy;
+          linkButton.addEventListener("click", () => startLink("discord"));
+        }
+        const dismissButton = document.getElementById("dismissDiscordLinkButton");
+        if (dismissButton) {
+          dismissButton.addEventListener("click", dismissDiscordLink);
+        }
+      }
+
+      if (!state.integrationLinks.length) {
+        listRoot.innerHTML = '<div class="empty">尚未連結 Discord Bot。在 Discord 輸入 /yabus link 開始。</div>';
+        return;
+      }
+      listRoot.innerHTML = `
+        <md-list style="background: transparent; padding: 0;">
+          ${state.integrationLinks.map((link) => `
+            <md-list-item style="--md-list-item-hover-state-layer-color: transparent;">
+              <span slot="headline">${escapeHtml(link.client_name)}：${escapeHtml(link.external_name || link.external_user_id)}</span>
+              <span slot="supporting-text">
+                連結於 ${escapeHtml(formatTime(link.created_at))}，最近使用 ${escapeHtml(formatTime(link.last_used_at))}
+              </span>
+              <md-icon slot="start">smart_toy</md-icon>
+              <md-text-button slot="end" data-revoke-link="${escapeHtml(link.link_id)}">取消連結</md-text-button>
+            </md-list-item>
+            <md-divider></md-divider>
+          `).join("")}
+        </md-list>`;
+      listRoot.querySelectorAll("[data-revoke-link]").forEach((button) => {
+        button.disabled = state.busy;
+        button.addEventListener("click", () => revokeIntegrationLink(button.getAttribute("data-revoke-link")));
+      });
+    }
+
     function renderButtons() {
       const linkedProviders = new Set((state.account && state.account.identities || []).map((identity) => identity.provider));
       const linkGoogleButton = document.getElementById("linkGoogleButton");
@@ -879,6 +1074,7 @@
       renderIdentities();
       renderCurrentDevice();
       renderDevices();
+      renderIntegrations();
       renderButtons();
 
       const adminNav = document.getElementById("adminNavContainer");

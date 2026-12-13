@@ -253,6 +253,18 @@ class Settings:
     # Budget for all quarantined (damaged) copies together. A copy that does
     # not fit is not made; collection pauses instead.
     eta_observations_quarantine_max_bytes: int = 1024**3
+    # First-party service clients (app/integrations). Only SHA-256 hex digests
+    # of the Discord bot's service token are configured here, never the token;
+    # several digests allow rotation. Empty disables the integration endpoints.
+    discord_bot_service_token_hashes: tuple[str, ...] = ()
+    # How long a /link code handed to a Discord user stays usable.
+    integration_link_ttl_seconds: int = 600
+    # Background dispatcher for arrival reminders and trip-request expiry.
+    # Runs only on the app-data authority (primary).
+    reminder_engine_enabled: bool = True
+    reminder_engine_interval_seconds: float = 30.0
+    # A remote trip request nobody acted on within this many seconds expires.
+    trip_request_ttl_seconds: int = 600
 
     def __post_init__(self) -> None:
         if self.app_db_path is None:
@@ -415,6 +427,16 @@ class Settings:
             eta_observations_quarantine_max_bytes=int(
                 os.getenv("ETA_OBSERVATIONS_QUARANTINE_MAX_BYTES", str(1024**3))
             ),
+            discord_bot_service_token_hashes=tuple(
+                item.lower()
+                for item in _split_csv(os.getenv("DISCORD_BOT_SERVICE_TOKEN_SHA256"), ())
+            ),
+            integration_link_ttl_seconds=int(os.getenv("INTEGRATION_LINK_TTL_SECONDS", "600")),
+            reminder_engine_enabled=_env_bool(os.getenv("REMINDER_ENGINE_ENABLED"), True),
+            reminder_engine_interval_seconds=float(
+                os.getenv("REMINDER_ENGINE_INTERVAL_SECONDS", "30")
+            ),
+            trip_request_ttl_seconds=int(os.getenv("TRIP_REQUEST_TTL_SECONDS", "600")),
         )
 
     def require_tdx_credentials(self) -> None:
