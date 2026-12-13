@@ -810,6 +810,62 @@ class RealtimeBackfillTests(unittest.TestCase):
         self.assertEqual(stops["STOP1"]["etas"][0]["source"], "taichung_ebus")
         self.assertEqual(taichung.requested_xnos, [[307]])
 
+    def test_taichung_tdx_timeout_uses_municipal_eta_for_single_and_batch(self) -> None:
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                municipal = self._taichung_client()
+                service, _ = self._build_services(taichung_client=municipal)
+                with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                                  side_effect=Timeout("TDX offline")):
+                    if batch:
+                        snapshot = service.get_batch_snapshots(["TXG307"])["TXG307"]
+                    else:
+                        snapshot = service.get_snapshot("TXG307", force_refresh=True)
+                self.assertEqual(snapshot["paths"][0]["stops"][0]["eta"], 45)
+                self.assertEqual(snapshot["paths"][0]["stops"][0]["etas"][0]["source"], "taichung_ebus")
+                self.assertEqual(municipal.requested_xnos, [[307]])
+
+    def test_taichung_public_realtime_endpoint_uses_fallback_on_tdx_503(self) -> None:
+        from requests import HTTPError, Response
+
+        municipal = self._taichung_client()
+        service, _ = self._build_services(taichung_client=municipal)
+        app = FastAPI()
+        app.state.realtime_service = service
+        app.include_router(routes.router)
+        unavailable = Response()
+        unavailable.status_code = 503
+        with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                          side_effect=HTTPError(response=unavailable)), TestClient(app) as client:
+            response = client.get("/api/v1/routes/TXG307/realtime")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["paths"][0]["stops"][0]["etas"][0]["source"], "taichung_ebus")
+
+    def test_taichung_does_not_cover_nontransient_tdx_failure(self) -> None:
+        from requests import HTTPError, Response
+
+        municipal = self._taichung_client()
+        service, _ = self._build_services(taichung_client=municipal)
+        bad_request = Response()
+        bad_request.status_code = 400
+        with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                          side_effect=HTTPError(response=bad_request)):
+            with self.assertRaises(HTTPError):
+                service.get_snapshot("TXG307", force_refresh=True)
+        self.assertEqual(municipal.requested_xnos, [])
+
+    def test_taichung_tdx_and_municipal_outage_preserves_stale_snapshot(self) -> None:
+        municipal = self._taichung_client()
+        service, _ = self._build_services(taichung_client=municipal)
+        before = service.get_snapshot("TXG307", force_refresh=True)
+        with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                          side_effect=Timeout("TDX offline")), patch.object(
+                              municipal, "fetch_route_payloads", side_effect=Timeout("eBus offline")
+                          ):
+            result = service.get_snapshot("TXG307", force_refresh=True)
+        self.assertTrue(result["stale"])
+        self.assertEqual(result["paths"], before["paths"])
+
     def test_taichung_ebus_fallback_does_not_override_native_tdx_eta(self) -> None:
         routeid = "TXG307"
         self.client.eta_payload_by_route[routeid] = [{
