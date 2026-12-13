@@ -14,6 +14,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -24,6 +25,7 @@ from app.config import Settings
 from app.db import get_connection, init_app_db, init_db
 from app.integrations import push as push_module
 from app.integrations.common import install_error_handler
+from app.integrations.devices import FOREGROUND_TRIP_TTL_SECONDS
 from app.integrations.events import ack_events, lease_events
 from app.integrations.reminders import TAIPEI, estimate_for_stop, evaluate_reminders
 from app.integrations.service_auth import hash_service_token
@@ -315,6 +317,114 @@ class ServiceAuthAndLinkingTests(IntegrationApiTestBase):
         request.headers = {"x-yabus-service-token": "wrong"}
         request.state = SimpleNamespace()
         self.assertEqual(request_rate_limit_key(request), "ip:10.0.0.1")
+
+
+class ForegroundTripTests(IntegrationApiTestBase):
+    endpoint = "/api/v1/account/devices/current/foreground-trip"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.link_alice()
+
+    def targets(self):
+        response = self.client.get("/api/v1/account/devices/targets", headers=self.bot(ALICE_DISCORD))
+        self.assertEqual(response.status_code, 200, response.text)
+        return {item["device_id"]: item for item in response.json()["devices"]}
+
+    def declare(self, login, enabled=True, platform="ios"):
+        body = {"platform": platform, "enabled": enabled}
+        response = self.client.put(self.endpoint, headers=self.device(login), json=body)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"ok": True, **body})
+
+    def test_only_a_device_can_explicitly_register_its_own_native_prompt(self) -> None:
+        body = {"platform": "ios", "enabled": True}
+        for headers, status in (({}, 401), (self.bot(ALICE_DISCORD), 403)):
+            self.assertEqual(self.client.put(self.endpoint, headers=headers, json=body).status_code, status)
+        for invalid in (
+            {"platform": "ios"},
+            {**body, "platform": "web"},
+            {**body, "enabled": "true"},
+            {**body, "device_id": str(self.alice.device_id)},
+            {**body, "trip_tracking": "auto"},
+            {**body, "token": "not-a-push-token"},
+        ):
+            response = self.client.put(self.endpoint, headers=self.device(self.alice), json=invalid)
+            self.assertEqual(response.status_code, 422, response.text)
+        # Pulling pending requests alone never implicitly enables a device.
+        self.client.get("/api/v1/account/trip-requests/pending", headers=self.device(self.alice))
+        self.assertFalse(self.targets()[str(self.alice.device_id)]["can_start_trip"])
+
+    def test_foreground_device_can_decline_a_request_without_any_push(self) -> None:
+        phone_id = str(self.alice.device_id)
+        self.declare(self.alice)
+        self.declare(self.alice)
+        phone = self.targets()[phone_id]
+        self.assertTrue(phone["can_start_trip"])
+        self.assertEqual(phone["trip_tracking"], "confirm")
+        self.assertIsNone(phone["push_platform"])
+        self.assertFalse(phone["can_receive_reminders"])
+        response = self.client.post(
+            "/api/v1/account/trip-requests",
+            headers=self.bot(ALICE_DISCORD),
+            json={
+                "device_id": phone_id, "routeid": "TPE307", "pathid": 0,
+                "board_stopid": "1001", "dest_stopid": "1003",
+            },
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        request = response.json()
+        self.assertEqual(request["status"], "pending")
+        self.assertEqual(request["push_status"], "skipped:no_push_device")
+        self.assertEqual(self.sent_messages, [])
+        pending = self.client.get(
+            "/api/v1/account/trip-requests/pending", headers=self.device(self.alice)
+        ).json()["requests"]
+        self.assertEqual([item["status"] for item in pending], ["delivered"])
+        declined = self.client.post(
+            f"/api/v1/account/trip-requests/{request['request_id']}/status",
+            headers=self.device(self.alice),
+            json={"status": "declined", "reason": "user_declined"},
+        )
+        self.assertEqual(declined.json()["status"], "declined")
+        self.declare(self.alice, enabled=False)
+        self.assertFalse(self.targets()[phone_id]["can_start_trip"])
+
+    def test_other_devices_keep_their_own_capabilities_and_push(self) -> None:
+        self.register_alice_push()
+        tablet = self._login("discord", ALICE_DISCORD, "alice-tablet")
+        other = self._login("discord", ALICE_DISCORD, "alice-other")
+        self.declare(tablet, platform="android")
+        targets = self.targets()
+        self.assertEqual(len(targets), 3)
+        self.assertEqual(targets[str(self.alice.device_id)]["push_platform"], "android")
+        self.assertTrue(targets[str(self.alice.device_id)]["can_receive_reminders"])
+        self.assertTrue(targets[str(tablet.device_id)]["can_start_trip"])
+        self.assertFalse(targets[str(other.device_id)]["can_start_trip"])
+        self.declare(tablet, enabled=False, platform="android")
+        self.assertTrue(self.targets()[str(self.alice.device_id)]["can_start_trip"])
+
+    def test_declaration_expires_independently_of_account_activity_and_on_new_login(self) -> None:
+        phone_id = str(self.alice.device_id)
+        self.declare(self.alice)
+        with get_connection(self.settings.app_db_path) as db:
+            at = db.execute("SELECT updated_at FROM account_foreground_trip_devices").fetchone()[0]
+            db.execute("UPDATE account_devices SET last_seen_at = ? WHERE id = ?", (at + 1, self.alice.device_id))
+            db.commit()
+        with patch("app.integrations.devices.now_seconds", return_value=at + FOREGROUND_TRIP_TTL_SECONDS):
+            self.assertFalse(self.targets()[phone_id]["can_start_trip"])
+        self.declare(self.alice)
+        with get_connection(self.settings.app_db_path) as db:
+            db.execute("UPDATE account_devices SET last_seen_at = 1 WHERE id = ?", (self.alice.device_id,))
+            db.commit()
+        self.assertFalse(self.targets()[phone_id]["can_start_trip"])
+        self.declare(self.alice)
+        self.assertTrue(self.targets()[phone_id]["can_start_trip"])
+        renewed = self._login("discord", ALICE_DISCORD, "alice-phone")
+        self.assertEqual(renewed.device_id, self.alice.device_id)
+        self.assertFalse(self.targets()[phone_id]["can_start_trip"])
+        self.declare(renewed)
+        self.assertTrue(self.targets()[phone_id]["can_start_trip"])
 
 
 class TripRequestTests(IntegrationApiTestBase):
@@ -1048,6 +1158,7 @@ class IntegrationSchemaMigrationTests(unittest.TestCase):
             with get_connection(path) as connection:
                 for table, column in (
                     ("integration_events", "link_id"),
+                    ("account_foreground_trip_devices", "token_id"),
                     ("arrival_reminders", "discord_link_id"),
                     ("trip_requests", "source_link_id"),
                 ):

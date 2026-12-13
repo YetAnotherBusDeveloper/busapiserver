@@ -502,6 +502,15 @@ CREATE TABLE IF NOT EXISTS account_device_push (
 CREATE INDEX IF NOT EXISTS idx_account_device_push_account
     ON account_device_push(account_id);
 
+-- A foreground-only trip prompt is not a push subscription. Tie it to
+-- this login, so signing back in does not inherit a previous declaration.
+CREATE TABLE IF NOT EXISTS account_foreground_trip_devices (
+    token_id   INTEGER PRIMARY KEY,
+    platform   TEXT NOT NULL CHECK (platform IN ('ios', 'android')),
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (token_id) REFERENCES account_device_tokens(id) ON DELETE CASCADE
+);
+
 -- A request, made from another client (e.g. Discord), for one of the
 -- account's devices to start trip tracking. Only transit ids travel; the
 -- device reports what it did, never where it is. Status is relayed back to

@@ -80,6 +80,7 @@ App 推播（遠端行程、App 提醒）沿用既有的 `FCM_SERVICE_ACCOUNT_JS
 | --- | --- |
 | `PUT /api/v1/account/devices/current/push` | `{token, platform: android｜web, capabilities:{trip_tracking: none｜confirm｜auto, notifications, app_version}}`，把 FCM token 綁到目前登入裝置 |
 | `DELETE /api/v1/account/devices/current/push` | 解除綁定（登出前呼叫） |
+| `PUT /api/v1/account/devices/current/foreground-trip` | `{platform: ios｜android, enabled: true｜false}`，目前登入的手機可明確宣告或撤回「到前景時詢問」能力。不得傳入裝置 ID、推播 token 或位置。 |
 | `GET /api/v1/account/trip-requests/pending` | 這台裝置尚未處理的要求（無推播時於 App 回到前景時拉取） |
 | `POST /api/v1/account/trip-requests/{id}/status` | `{status: delivered｜opened｜started｜declined｜failed, reason?}` |
 | `GET/DELETE /api/v1/account/integrations/links[/{id}]`、`POST /api/v1/account/integrations/link-requests/preview｜approve` | 帳戶頁管理與核准連結 |
@@ -88,9 +89,11 @@ App 推播（遠端行程、App 提醒）沿用既有的 `FCM_SERVICE_ACCOUNT_JS
 
 1. Bot 列出 `can_start_trip` 的裝置，使用者選擇裝置、路線、上車與下車站。
 2. BusAPI 驗證站序（上車站必須在下車站之前，否則 422 `invalid_trip`）。同參數的未完成要求視為重複（不重複推播）；同一裝置較舊的未完成要求會被 `superseded`。
-3. 透過 FCM 送出高優先通知（`data.type=trip_request`、`request_id`、`link=/route/...&tripRequest=<id>`，同裝置以 collapse key 合併）。
-4. 使用者**點通知**後 App 回報 `opened`，開啟路線頁並啟動既有的背景乘車追蹤，成功回報 `started`，否則回報 `failed`（`permission_required`、`monitor_disabled`、`route_unavailable`、`unsupported`、`other`）或 `declined`（`user_declined`、`active_trip`）。
+3. 有推播時，透過 FCM 送出高優先通知（`data.type=trip_request`、`request_id`、`link=/route/...&tripRequest=<id>`，同裝置以 collapse key 合併）。無推播時，`push_status=skipped:no_push_device`，等待 App 到前景拉取；拉取只會標記 `delivered`，並非同意啟動。
+4. 使用者**點通知或同意 App 內的詢問**後 App 回報 `opened`，開啟路線頁並啟動既有的背景乘車追蹤，成功回報 `started`，否則回報 `failed`（`permission_required`、`monitor_disabled`、`route_unavailable`、`unsupported`、`other`）或 `declined`（`user_declined`、`active_trip`）。
 5. 狀態以 `trip_request_status` 事件回傳給 Bot；逾時未處理變為 `expired`。
+
+前景能力只綁定目前有效的登入工作階段。使用者在手機「設定 → 使用與更新」開啟「背景乘車提醒」及「開啟 App 時詢問遠端乘車要求」後，App 在前景更新聲明；關閉時傳 `enabled: false`。後者預設關閉，是該帳號的本機選項，不能由雲端同步啟用。未註冊推播時，最近一次聲明和最近使用時間都須在 7 天內，才列為 `can_start_trip=true`、`trip_tracking=confirm`；`push_platform` 仍為空，`can_receive_reminders=false`。裝置名稱、登入與拉取行為本身不代表同意。舊的推播與拉取 API 使用方式不變。
 
 **為什麼需要點通知**：Android 14 起，需要定位權限的前景服務不能從背景建立，即使收到高優先 FCM 也一樣；「使用者點擊通知」屬於允許的例外。完全自動開始需要「一律允許」定位並在背景建立行程，涉及更嚴格的權限審查，目前**未實作**，`trip_tracking=auto` 只是預留值。iOS 目前沒有 APNs 推播管道（既有推播只支援 Android／Web），因此 iOS 只能在 App 回到前景時以 `pending` 拉取。以上平台行為**尚未在實機上驗證**。
 

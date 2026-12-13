@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from app.account_sync_service import get_sync_document, to_iso8601
 from app.integrations import devices as devices_service
@@ -214,6 +214,11 @@ class PushRegistrationBody(_Strict):
     capabilities: dict[str, Any] = Field(default_factory=dict)
 
 
+class ForegroundTripBody(_Strict):
+    platform: Literal["ios", "android"]
+    enabled: StrictBool
+
+
 @router.get("/api/v1/account/devices/targets")
 def device_targets(request: Request, response: Response) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_DEVICES_READ)
@@ -223,6 +228,19 @@ def device_targets(request: Request, response: Response) -> dict[str, Any]:
             request.app.state.settings, account_id=actor.account_id
         )
     }
+
+
+@router.put("/api/v1/account/devices/current/foreground-trip")
+def set_current_device_foreground_trip(request: Request, body: ForegroundTripBody) -> dict[str, Any]:
+    actor = require_device(request)
+    return devices_service.set_foreground_trip(
+        request.app.state.settings,
+        account_id=actor.account_id,
+        device_id=actor.device_id,
+        token_id=actor.device_token_id,
+        platform=body.platform,
+        enabled=body.enabled,
+    )
 
 
 @router.put("/api/v1/account/devices/current/push")

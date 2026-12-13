@@ -12,10 +12,13 @@ from .push import PUSH_PLATFORMS
 
 # What a device may declare about itself. Permission *state* only; never a
 # location. "confirm": it can start trip tracking once the user taps a
-# notification. "auto" is reserved for a future build that can start tracking
-# without a tap (Android with all-the-time location; not implemented).
+# notification or accepts a foreground prompt. "auto" is reserved for a
+# future build without a tap (Android with all-the-time location; not implemented).
 TRIP_TRACKING_MODES = ("none", "confirm", "auto")
 _ALLOWED_CAPABILITY_KEYS = {"trip_tracking", "notifications", "app_version"}
+# A native app renews this declaration on foreground entry, not on generic
+# account activity. Old installations, including a downgrade, age out.
+FOREGROUND_TRIP_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
 def normalize_capabilities(raw: Any) -> dict[str, Any]:
@@ -92,26 +95,66 @@ def unregister_device_push(settings: Settings, *, account_id: int, device_id: in
     return cursor.rowcount > 0
 
 
+def set_foreground_trip(
+    settings: Settings,
+    *,
+    account_id: int,
+    device_id: int,
+    token_id: int,
+    platform: str,
+    enabled: bool,
+) -> dict[str, Any]:
+    """A signed-in native app can offer to ask, never to auto-start or receive push."""
+    with get_connection(settings.app_db_path) as connection:
+        if enabled:
+            # Bind to the exact login that requested this, even if sign-out
+            # or another sign-in races the HTTP request.
+            cursor = connection.execute(
+                """
+                INSERT INTO account_foreground_trip_devices (token_id, platform, updated_at)
+                SELECT t.id, ?, ?
+                FROM account_device_tokens t
+                JOIN account_devices d ON d.id = t.device_id AND d.account_id = t.account_id
+                WHERE t.id = ? AND t.device_id = ? AND t.account_id = ? AND t.revoked_at IS NULL
+                ON CONFLICT(token_id) DO UPDATE SET
+                    platform = excluded.platform, updated_at = excluded.updated_at
+                """,
+                (platform, now_seconds(), token_id, device_id, account_id),
+            )
+            if not cursor.rowcount:
+                raise IntegrationError(401, "auth_required", "Sign in again to register this device.")
+        else:
+            connection.execute("DELETE FROM account_foreground_trip_devices WHERE token_id = ?", (token_id,))
+        connection.commit()
+    return {"ok": True, "enabled": enabled, "platform": platform}
+
+
 def list_device_targets(settings: Settings, *, account_id: int) -> list[dict[str, Any]]:
     """Signed-in devices of the account, with what each can receive."""
     with get_connection(settings.app_db_path) as connection:
         rows = connection.execute(
             """
             SELECT d.id, d.device_name, d.last_seen_at,
-                   p.platform AS push_platform, p.capabilities_json, p.updated_at AS push_updated_at
+                   p.platform AS push_platform, p.capabilities_json,
+                   f.platform AS foreground_platform
             FROM account_devices d
-            JOIN account_device_tokens t ON t.device_id = d.id AND t.revoked_at IS NULL
+            JOIN account_device_tokens t ON t.device_id = d.id AND t.account_id = d.account_id
+                AND t.revoked_at IS NULL
             LEFT JOIN account_device_push p ON p.device_id = d.id AND p.account_id = d.account_id
+            LEFT JOIN account_foreground_trip_devices f ON f.token_id = t.id
+                AND MIN(f.updated_at, d.last_seen_at) > ?
             WHERE d.account_id = ?
-            ORDER BY d.last_seen_at DESC
+            ORDER BY d.last_seen_at DESC, d.id DESC
             """,
-            (account_id,),
+            (now_seconds() - FOREGROUND_TRIP_TTL_SECONDS, account_id),
         ).fetchall()
     targets = []
     for row in rows:
         capabilities = loads_object(row["capabilities_json"])
         push_platform = row["push_platform"]
         trip_mode = capabilities.get("trip_tracking", "none") if push_platform else "none"
+        if not push_platform and row["foreground_platform"]:
+            trip_mode = "confirm"
         targets.append(
             {
                 "device_id": str(row["id"]),

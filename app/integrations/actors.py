@@ -34,6 +34,7 @@ class AccountActor:
     client_id: str | None = None
     external_user_id: str | None = None
     link: IntegrationLink | None = None
+    device_token_id: int | None = None
 
     def can(self, scope: str) -> bool:
         if self.kind == "device":
@@ -85,7 +86,10 @@ def resolve_actor(request: Request) -> AccountActor | None:
         principal = get_request_principal(request)
         if principal is not None:
             actor = AccountActor(
-                account_id=principal.account_id, kind="device", device_id=principal.device_id
+                account_id=principal.account_id,
+                kind="device",
+                device_id=principal.device_id,
+                device_token_id=principal.token_id,
             )
     request.state.account_actor = actor
     return actor
