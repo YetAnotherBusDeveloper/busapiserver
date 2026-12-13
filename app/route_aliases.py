@@ -115,6 +115,13 @@ class RouteAliasIndex:
         """The TDX RouteUID to query ``routeid`` by, or None when unknown."""
         return self._uid_by_routeid.get(routeid)
 
+    def exact_route_uid(self, routeid: str, direction: int) -> str | None:
+        """A persisted, unambiguous mapping in both directions; never a legacy guess."""
+        uid = self._uid_by_routeid.get(routeid)
+        if uid is not None and self._routeid_by_uid_dir.get((uid, direction)) == routeid:
+            return uid
+        return None
+
     def family_routeids(self, route_uid: str) -> tuple[str, ...]:
         """Every routeid sharing ``route_uid``, ambiguous families included.
 

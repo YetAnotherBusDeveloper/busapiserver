@@ -368,6 +368,14 @@ TDX 的台中 ETA 曾在 2026-11/12 整整空白約 25 小時，所有台中路�
 | `TAICHUNG_EBUS_TIMEOUT` | 上游逾時秒數（未設時沿用 `TDX_REQUEST_TIMEOUT`） | `30` |
 | `TAICHUNG_EBUS_MAX_ROUTES_PER_REFRESH` | 單次刷新最多補幾條路線 | `60` |
 
+### 臺北市即時到站備援（預設關閉）
+
+設定 `TAIPEI_FALLBACK_ENABLED=true` 後，僅當臺北市的 TDX 到站查詢逾時、連線失敗或回傳 HTTP 429／5xx，才在原請求期限內讀取市府的 `GetEstimateTime.gz`。不需額外金鑰；同一服務每 20 秒最多下載一份全市快照。TDX 成功回應（包括 `200 []`）、其他縣市及車輛位置查詢不會改用此來源。
+
+僅採用本機 `route_uids` 中主路線、方向可唯一對應，且該方向確有此站牌的資料。市府未提供可用秒數、方向不明、資料超過 90 秒或無法解析時，不以舊資料冒充新觀測。此來源不推測車牌、不寫入 TDX 觀測資料；使用前請確認下游保留 `etas[].attribution` 顯名資訊。
+
+資料來源：臺北市公共運輸處（依快照年份），[臺北市預估到站時間(公車)](https://data.taipei/dataset/detail?id=f11a5af0-7b37-48ef-98cc-f6f102ed43c6)。本資料依[政府資料開放授權條款第 1 版](https://data.gov.tw/license)釋出，使用者應遵守授權條件及義務。
+
 ### ETA 觀測資料收集（預設關閉）
 
 | 變數 | 說明 | 預設值 |
@@ -677,7 +685,8 @@ curl http://127.0.0.1:8000/api/v1/routes/TPE307/realtime
   - `plate`：車牌（若有）
   - `eta`：預估到站秒數
   - `is_arriving`：是否標記為即將進站
-  - `source`：同上，`tdx` 或 `backfill_buses`
+  - `source`：`tdx`、`backfill_buses`，或市府備援 `ntpc_opendata`、`taichung_ebus`、`taipei_opendata`
+  - `attribution`：臺北市備援資料的原始提供機關、年份、資料集名稱及授權條款
   - `estimated`：是否為由車輛位置回推合成的到站時間，而非 TDX 直接提供
 
 車輛位置查詢：

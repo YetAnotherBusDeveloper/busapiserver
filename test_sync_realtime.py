@@ -1,17 +1,20 @@
 from __future__ import annotations
 
+import gzip
+import json
 import tempfile
 import threading
 import time
 import unittest
-from datetime import datetime
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from requests import Timeout
+from requests import HTTPError, Response, Timeout
 
 from app.api import routes
 from app.config import Settings
@@ -794,6 +797,201 @@ class RealtimeBackfillTests(unittest.TestCase):
         client.name_to_xno = {"307": 307}
         client.payload_by_xno = {307: self._taichung_payload()}
         return client
+
+    def _enable_taipei(self) -> None:
+        self.settings = replace(self.settings, tdx_cities=("Taipei", "Taichung", "NewTaipei"),
+                                taipei_fallback_enabled=True)
+        self._seed_route("TPE101320")
+        with get_connection(self.db_path) as connection, connection:
+            connection.execute("INSERT INTO route_uids VALUES ('TPE10132', 0, 'TPE101320')")
+            connection.execute("UPDATE stops SET stopid=CAST(33209+seq AS TEXT) WHERE routeid='TPE101320'")
+
+    @staticmethod
+    def _taipei_feed(captured, rows, city="台北市"):
+        when = datetime.fromtimestamp(captured, tz=timezone(timedelta(hours=8)))
+        info = {"UpdateTime": when.strftime("%Y/%m/%d %H:%M:%S"), "Location": {"name": city}}
+        data = {"EssentialInfo": info, "BusInfo": rows}
+        response = Response()
+        response.status_code = 200
+        response._content = gzip.compress(json.dumps(data).encode())
+        response._content_consumed = True
+        return response
+
+    def test_taipei_outage_exact_ids_and_source_time_on_public_endpoints(self) -> None:
+        self._enable_taipei()
+        now = 1_800_000_000
+        row = {"RouteID": 10132, "StopID": 33210, "GoBack": "0", "EstimateTime": "100"}
+        feed = self._taipei_feed(now - 7, [
+            row, {**row, "GoBack": "1"}, {**row, "StopID": 33211, "GoBack": "2"},
+            {**row, "StopID": 33212, "EstimateTime": "-1"}, {**row, "StopID": 99999},
+            {**row, "StopID": 33211, "RouteID": 101320},
+        ])
+        for path in ("/routes/TPE101320/realtime", "/routes/TPE101320/realtime?prefer_cached=true",
+                     "/batchroutes/TPE101320/realtime"):
+            with self.subTest(path=path):
+                collector = Mock()
+                service, _ = self._build_services(eta_observations=collector)
+                app = FastAPI()
+                app.state.realtime_service = service
+                app.include_router(routes.router)
+                upstream = Response()
+                upstream.status_code = 503
+                with patch("time.time", return_value=now), patch("requests.get", return_value=feed) as fetch, \
+                     patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                                  side_effect=HTTPError(response=upstream)), TestClient(app) as client:
+                    response = client.get("/api/v1" + path)
+                self.assertEqual(response.status_code, 200)
+                snapshot = response.json()
+                if "batch" in path:
+                    snapshot = snapshot["routes"]["TPE101320"]
+                self.assertEqual(snapshot["updated_at"], now - 7)
+                stops = snapshot["paths"][0]["stops"]
+                self.assertEqual([(stop["stopid"], stop["eta"]) for stop in stops], [("33210", 93)])
+                self.assertEqual(stops[0]["buses"], [])
+                eta = stops[0]["etas"][0]
+                self.assertEqual(eta["source"], "taipei_opendata")
+                self.assertIn("臺北市公共運輸處", eta["attribution"])
+                self.assertIn("https://data.gov.tw/license", eta["attribution"])
+                self.assertEqual(fetch.call_count, 1)
+                collector.submit.assert_not_called()
+
+    def test_taipei_off_by_default_and_never_masks_empty_success_or_other_cities(self) -> None:
+        self.assertFalse(self.settings.taipei_fallback_enabled)
+        self._enable_taipei()
+        self._seed_route("NWT101320")
+        disabled = RealtimeService(replace(self.settings, taipei_fallback_enabled=False), self.client)
+        service, _ = self._build_services()
+        bad_request = Response()
+        bad_request.status_code = 400
+        with patch("requests.get") as fetch:
+            with patch.object(self.client, "fetch_estimated_time_of_arrival_batch", side_effect=Timeout()):
+                for target, rid in ((disabled, "TPE101320"), (service, "NWT101320"), (service, "TXG307")):
+                    with self.assertRaises(Timeout):
+                        target.get_snapshot(rid, force_refresh=True)
+            with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
+                              side_effect=HTTPError(response=bad_request)), self.assertRaises(HTTPError):
+                service.get_snapshot("TPE101320", force_refresh=True)
+            empty = service.get_snapshot("TPE101320", force_refresh=True)
+            self.assertFalse(any(path["stops"] for path in empty["paths"]))
+            fetch.assert_not_called()
+
+    def test_taipei_requires_persisted_unambiguous_direction_and_stop(self) -> None:
+        self._enable_taipei()
+        # An ambiguous sibling not requested by this batch must still rule out the match.
+        self._seed_route("TPE101321")
+        self._seed_route("TPE101330")  # looks mappable by trimming the final digit; no route_uids
+        with get_connection(self.db_path) as connection, connection:
+            connection.execute("INSERT INTO route_uids VALUES ('TPE10132', 0, 'TPE101321')")
+            connection.execute("UPDATE stops SET stopid='33210' WHERE routeid='TPE101330' AND seq=1")
+        service, _ = self._build_services()
+        feed = self._taipei_feed(time.time(), [
+            {"RouteID": uid, "StopID": 33210, "GoBack": "0", "EstimateTime": "150"}
+            for uid in (10132, 10133)
+        ])
+        with patch("requests.get", return_value=feed) as fetch, patch.object(
+            self.client, "fetch_estimated_time_of_arrival_batch", side_effect=Timeout()
+        ):
+            self.assertEqual(service.get_batch_snapshots(["TPE101320", "TPE101330"]), {})
+            fetch.assert_not_called()
+
+    def test_taipei_snapshot_is_not_renewed_and_expired_or_failed_feeds_stay_stale(self) -> None:
+        self._enable_taipei()
+        now = 1_800_000_000
+        row = {"RouteID": 10132, "StopID": 33210, "GoBack": "0", "EstimateTime": "100"}
+        service, _ = self._build_services()
+        with patch("time.time", return_value=now) as clock, \
+             patch.object(self.client, "fetch_estimated_time_of_arrival_batch", side_effect=Timeout()), \
+             patch("requests.get", return_value=self._taipei_feed(now - 10, [row])) as fetch:
+            first = service.get_snapshot("TPE101320", force_refresh=True)
+            self.assertFalse(first["stale"])
+            clock.return_value = now + 6
+            repeated = service.get_snapshot("TPE101320", force_refresh=True)
+            self.assertTrue(repeated["stale"])
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(service._cache["TPE101320"].fetched_at, now - 10)
+            clock.return_value = now + REALTIME_MAX_AGE_SECONDS - 9
+            self.assertIsNone(service._get_cached("TPE101320", allow_expired=True))
+
+        broken = self._taipei_feed(now, [row])
+        broken._content = b"not gzip"
+        for feed in (
+            self._taipei_feed(now, []), broken, self._taipei_feed(now + 60, [row]),
+            self._taipei_feed(now, [row], city="新北市"),
+            self._taipei_feed(now - 91, [row]), self._taipei_feed(now - 12, [row]),
+            self._taipei_feed(now, [row, {**row, "EstimateTime": "120"}]),
+        ):
+            service, _ = self._build_services()
+            self.client.eta_payload_by_route["TPE101320"] = [
+                {"SubRouteUID": "TPE101320", "StopID": "33210", "Direction": 0, "EstimateTime": 200,
+                 "UpdateTime": self._gps_time(now - 5)}
+            ]
+            with patch("time.time", return_value=now):
+                service.get_snapshot("TPE101320", force_refresh=True)
+                with patch("requests.get", return_value=feed), patch.object(
+                    self.client, "fetch_estimated_time_of_arrival_batch", side_effect=Timeout()
+                ):
+                    snapshot = service.get_snapshot("TPE101320", force_refresh=True)
+                    self.assertTrue(snapshot["stale"])
+                    self.assertEqual(snapshot["updated_at"], now - 5)
+                    self.assertEqual(snapshot["paths"][0]["stops"][0]["eta"], 195)
+
+    def test_taipei_outage_snapshot_cannot_be_validated_by_tdx_304(self) -> None:
+        self._enable_taipei()
+        service, _ = self._build_services()
+        now = 1_800_000_000
+        feed = self._taipei_feed(now - 3, [
+            {"RouteID": 10132, "StopID": 33210, "GoBack": "0", "EstimateTime": "100"}
+        ])
+        native = [{"SubRouteUID": "TPE101320", "StopID": "33210", "Direction": 0,
+                   "EstimateTime": 200, "UpdateTime": self._gps_time(now - 10)}]
+        modified = "Mon, 11 May 2026 01:00:00 GMT"
+        validators = []
+
+        def primary(city, routeids, *, if_modified_since=None):
+            validators.append(if_modified_since)
+            if len(validators) == 2:
+                raise Timeout()
+            if if_modified_since == modified:
+                return TDXJSONResponse(None, 304, modified)
+            return TDXJSONResponse(native, 200, modified)
+
+        with patch("time.time", return_value=now), patch("requests.get", return_value=feed), \
+             patch.object(self.client, "fetch_estimated_time_of_arrival_batch", side_effect=primary):
+            for attempt, expected in enumerate(["tdx", "taipei_opendata", "tdx", "tdx"]):
+                if attempt:
+                    service._cache["TPE101320"].expires_at = 0
+                snapshot = (service.get_snapshot("TPE101320") if attempt % 2 == 0 else
+                            service.get_batch_snapshots(["TPE101320"])["TPE101320"])
+                self.assertEqual(snapshot["paths"][0]["stops"][0]["etas"][0]["source"], expected)
+            self.assertEqual(validators, [None, modified, None, modified])
+
+    def test_taipei_caps_provider_time_and_uses_one_snapshot_across_routes(self) -> None:
+        self._enable_taipei()
+        self.settings = replace(self.settings, realtime_request_budget_seconds=0.5)
+        self._seed_route("TPE157463")
+        with get_connection(self.db_path) as connection, connection:
+            connection.execute("INSERT INTO route_uids VALUES ('TPE16111', 0, 'TPE157463')")
+            connection.execute("UPDATE stops SET stopid='153800' WHERE routeid='TPE157463' AND seq=1")
+        feed = self._taipei_feed(time.time(), [
+            {"RouteID": 10132, "StopID": 33210, "GoBack": "0", "EstimateTime": "100"},
+            {"RouteID": 16111, "StopID": 153800, "GoBack": "0", "EstimateTime": "309"},
+        ])
+        service, _ = self._build_services()
+        clock = [100.0]
+
+        def primary(*args, **kwargs):
+            self.assertAlmostEqual(remaining_seconds(), 0.35)
+            clock[0] += 0.35
+            raise Timeout()
+
+        with patch("time.monotonic", side_effect=lambda: clock[0]), \
+             patch("requests.get", return_value=feed) as fetch, \
+             patch.object(self.client, "fetch_estimated_time_of_arrival_batch", side_effect=primary):
+            service.get_snapshot("TPE101320", force_refresh=True)
+            snapshot = service.get_batch_snapshots(["TPE157463"])["TPE157463"]
+            self.assertEqual(snapshot["paths"][0]["stops"][0]["stopid"], "153800")
+            self.assertEqual(fetch.call_count, 1)
+            self.assertAlmostEqual(fetch.call_args.kwargs["timeout"].total, 0.15)
 
     def test_uses_taichung_ebus_fallback_when_tdx_eta_empty(self) -> None:
         routeid = "TXG307"
