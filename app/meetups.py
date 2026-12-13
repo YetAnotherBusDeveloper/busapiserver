@@ -40,6 +40,13 @@ def _write(settings: Settings) -> Iterator[tuple[sqlite3.Connection, int]]:
 def expire_meetups(settings: Settings) -> None:
     """Storage cleanup only. Authorization never relies on the sweeper running."""
     with _write(settings) as (db, now):
+        if not settings.meetups_enabled:
+            # A short disable/re-enable must not resurrect an active snapshot
+            # or a pairing code. Keep only the mutually accepted relationships.
+            db.execute("DELETE FROM meetup_codes")
+            db.execute("DELETE FROM meetup_grants WHERE pending_until IS NOT NULL")
+            db.execute(f"UPDATE meetup_grants SET {_CLEAR_SNAPSHOT}, revision=revision+1")
+            return
         db.execute("DELETE FROM meetup_codes WHERE expires_at <= ?", (now,))
         db.execute("DELETE FROM meetup_grants WHERE pending_until <= ?", (now,))
         db.execute(f"UPDATE meetup_grants SET {_CLEAR_SNAPSHOT} WHERE expires_at <= ?", (now,))
@@ -121,7 +128,7 @@ def contacts(settings: Settings, account_id: int) -> dict:
     now = _now()
 
     def snapshot(row: sqlite3.Row, prefix: str) -> dict | None:
-        if not row["peer_link"] or (row[prefix + "expires_at"] or 0) <= now:
+        if not row["peer_link"] or not row[prefix + "route_id"] or (row[prefix + "expires_at"] or 0) <= now:
             return None
         return {k: row[prefix + k] for k in ("route_id", "stop_id", "shared_at", "expires_at")}
 
@@ -153,20 +160,20 @@ def contacts(settings: Settings, account_id: int) -> dict:
     return {"server_time": now, "contacts": result}
 
 
-def _stop_name(db: sqlite3.Connection, route_id: str | None, stop_id: str) -> str | None:
+def _stop_name(db: sqlite3.Connection, route_id: str, stop_id: str) -> str | None:
     # A raw stop ID can be reused by different cities. Never choose an
     # arbitrary display name, even after a catalog change.
     names = db.execute(
-        """SELECT DISTINCT name FROM stops WHERE stopid=? AND (? IS NULL OR routeid=?) LIMIT 2""",
-        (stop_id, route_id, route_id),
+        "SELECT DISTINCT name FROM stops WHERE stopid=? AND routeid=? LIMIT 2",
+        (stop_id, route_id),
     ).fetchall()
     return names[0][0] if len(names) == 1 else None
 
 
-def _known_transit(settings: Settings, route_id: str | None, stop_id: str | None) -> bool:
-    # No free text, map URLs, or coordinates. If both are specified, the stop
-    # must actually belong to that route in our existing public transit data.
-    if not route_id and not stop_id:
+def _known_transit(settings: Settings, route_id: str, stop_id: str | None) -> bool:
+    # The same raw stop ID and name can occur in multiple cities. Always
+    # require the public route ID, including for a selected boarding stop.
+    if not route_id:
         return False
     with get_readonly_connection(settings.db_path) as db:
         if stop_id:
@@ -176,7 +183,7 @@ def _known_transit(settings: Settings, route_id: str | None, stop_id: str | None
 
 def share(
     settings: Settings, account_id: int, link_id: str, *, revision: int,
-    route_id: str | None, stop_id: str | None, minutes: int,
+    route_id: str, stop_id: str | None, minutes: int,
 ) -> dict:
     if minutes not in VALID_MINUTES or not _known_transit(settings, route_id, stop_id):
         raise MeetupError(422, "Select a known public route or stop and a supported duration.")

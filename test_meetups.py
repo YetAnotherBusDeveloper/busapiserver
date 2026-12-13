@@ -193,19 +193,32 @@ class MeetupApiTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.publish(self.a, contact, expected=422, **invalid)
         self.assertIsNone(self.contacts(self.b)[0]["theirs"])
-        self.publish(self.a, contact, route_id=None, stop_id="S1", minutes=15)
+        self.publish(self.a, contact, route_id=None, stop_id="S1", expected=422)
+        self.publish(self.a, contact, route_id="R1", stop_id="S1", minutes=15)
         self.assertEqual(self.contacts(self.b)[0]["theirs"]["stop_id"], "S1")
         with get_connection(self.settings.db_path) as db, db:
             db.executescript("""
                 INSERT INTO paths(routeid, pathid, name) VALUES ('R2', 0, 'Inbound');
                 INSERT INTO stops(routeid,pathid,seq,stopid,name,lat,lon)
-                    VALUES ('R2',0,1,'S1','Another city',0,0);
+                    VALUES ('R2',0,1,'S1','Park',1,1);
             """)
         current, = self.contacts(self.a)
-        self.assertIsNone(current["mine"]["stop_name"])
+        self.assertEqual(current["mine"]["route_name"], "One")
         self.publish(self.a, current, route_id=None, stop_id="S1", expected=422)
         self.publish(self.a, current, route_id="R2", stop_id="S1")
-        self.assertEqual(self.contacts(self.b)[0]["theirs"]["stop_name"], "Another city")
+        self.assertEqual(self.contacts(self.b)[0]["theirs"]["route_name"], "Two")
+
+    def test_disabled_restart_drops_pending_data_without_resurrecting_a_share(self):
+        a, _ = self.pair(self.a, self.b)
+        self.publish(self.a, a)
+        queued, = self.contacts(self.a)
+        code = self.code(self.a)
+        self.call(self.a, "approve", code=self.code(self.c))
+        meetups.expire_meetups(replace(self.settings, meetups_enabled=False))
+        self.assertIsNone(self.contacts(self.b)[0]["theirs"])
+        self.assertEqual(len(self.contacts(self.a)), 1)
+        self.call(self.c, "approve", code=code, expected=404)
+        self.publish(self.a, queued, expected=409)
 
     def test_expiry_is_server_enforced_before_cleanup_then_removed_from_storage(self):
         contact, _ = self.pair(self.a, self.b)

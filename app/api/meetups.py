@@ -78,7 +78,7 @@ class Contact(BaseModel):
 
 class Snapshot(Contact):
     revision: int = Field(ge=0, le=2**63 - 2)
-    route_id: _TransitId | None = None
+    route_id: _TransitId
     stop_id: _TransitId | None = None
     minutes: int
 

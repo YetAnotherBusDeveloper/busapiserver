@@ -214,6 +214,8 @@ async def lifespan(app: FastAPI):
     log_dir = setup_logging(settings.project_dir)
     init_db(settings.db_path)
     init_app_db(settings.app_db_path)
+    if not settings.meetups_enabled:
+        expire_meetups(settings)
     # One-time migration for deployments that stored application data in the
     # static database. Moves auth/analytics/announcement/feedback/sync rows into
     # the dedicated application database and drops the legacy tables.

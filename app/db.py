@@ -446,7 +446,7 @@ CREATE TABLE IF NOT EXISTS meetup_grants (
     PRIMARY KEY (owner_id, peer_id),
     CHECK (owner_id <> peer_id),
     CHECK ((shared_at IS NULL AND expires_at IS NULL AND route_id IS NULL AND stop_id IS NULL)
-        OR (pending_until IS NULL AND (route_id IS NOT NULL OR stop_id IS NOT NULL)
+        OR (pending_until IS NULL AND route_id IS NOT NULL
             AND shared_at IS NOT NULL AND expires_at IS NOT NULL AND expires_at > shared_at))
 );
 CREATE INDEX IF NOT EXISTS idx_meetup_peer ON meetup_grants(peer_id);
