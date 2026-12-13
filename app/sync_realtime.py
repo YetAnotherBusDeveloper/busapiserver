@@ -33,6 +33,7 @@ from app.route_aliases import get_route_alias_index
 from app.request_budget import budget_lock, realtime_budget, remaining_seconds, request_budget
 from app.tdx_auth import TDXTokenManager
 from app.tdx_client import TDXClient, TDXJSONResponse
+from app.taipei_opendata import TAIPEI_SOURCE, TaipeiOpenData
 from app.taichung_ebus import (
     TAICHUNG_EBUS_SOURCE,
     TaichungEbusClient,
@@ -55,7 +56,7 @@ REALTIME_FETCH_STATE_RETENTION_SECONDS = 86400
 TDX_SOURCE = "tdx"
 BACKFILL_BUSES_SOURCE = "backfill_buses"
 NTPC_OPENDATA_SOURCE = "ntpc_opendata"
-ETA_SOURCES = {TDX_SOURCE, BACKFILL_BUSES_SOURCE, NTPC_OPENDATA_SOURCE, TAICHUNG_EBUS_SOURCE}
+ETA_SOURCES = {TDX_SOURCE, BACKFILL_BUSES_SOURCE, NTPC_OPENDATA_SOURCE, TAICHUNG_EBUS_SOURCE, TAIPEI_SOURCE}
 BACKFILL_MAX_STOP_DISTANCE_METERS = 500.0
 BACKFILL_MAX_ANCHOR_STOP_DISTANCE_METERS = 150.0
 BACKFILL_MAX_DISAPPEARANCE_SECONDS = 90
@@ -1135,6 +1136,7 @@ class RealtimeService:
         self.client = client
         self.route_buses_service = route_buses_service
         self.ntpc_opendata_client = ntpc_opendata_client
+        self._taipei = TaipeiOpenData() if settings.taipei_fallback_enabled else None
         self.taichung_ebus_client = taichung_ebus_client
         self.empty_feed_monitor = empty_feed_monitor or EmptyRealtimeMonitor(settings)
         self.eta_observations = eta_observations
@@ -1679,13 +1681,16 @@ class RealtimeService:
 
             schedule_travel_time_update(persist_safely)
 
+    def _outage_fallback_active(self, city: str) -> bool:
+        return self._taichung_fallback_active(city) or (city == "Taipei" and self._taipei is not None)
+
     def _fetch_tdx_batch_with_fallback_budget(
         self, city: str, routeids: list[str], *, if_modified_since: str | None,
     ) -> TDXJSONResponse:
         # A slow primary must not consume the entire deadline before the
         # municipal provider can run. Preserve the regular budget elsewhere.
         remaining = remaining_seconds()
-        if self._taichung_fallback_active(city) and remaining is not None:
+        if self._outage_fallback_active(city) and remaining is not None:
             reserve = min(2.0, remaining * 0.3)
             with request_budget(remaining - reserve):
                 return self.client.fetch_estimated_time_of_arrival_batch(
@@ -1696,12 +1701,46 @@ class RealtimeService:
         )
 
     def _allows_tdx_outage_fallback(self, city: str, error: requests.RequestException) -> bool:
-        if not self._taichung_fallback_active(city):
+        if not self._outage_fallback_active(city):
             return False
         if isinstance(error, (requests.Timeout, requests.ConnectionError)):
             return True
         status = error.response.status_code if error.response is not None else None
         return status is not None and (status == 429 or 500 <= status < 600)
+
+    def _refresh_taipei_outage(self, routes: dict[str, dict[str, Any]]) -> set[str]:
+        assert self._taipei is not None
+        aliases = get_route_alias_index(self.settings)
+        data = None
+        if any(aliases.exact_route_uid(rid, d) for rid, route in routes.items() for d in route["paths"]):
+            try:
+                data = self._taipei.current(REALTIME_MAX_AGE_SECONDS)
+            except Exception as exc:
+                LOGGER.warning("Taipei municipal ETA unavailable: %s", exc)
+        refreshed: set[str] = set()
+        if data is not None:
+            for routeid, route in routes.items():
+                previous = self._get_cached(routeid, allow_expired=True)
+                if previous and data.captured.timestamp() <= previous["updated_at"]:
+                    # A repeated city snapshot isn't a new observation.
+                    continue
+                items = data.route_items(route, aliases)
+                if not items:
+                    continue
+                snapshot = self._build_snapshot(
+                    routeid, route, items, realtime_buses=[], update_plate_states=False,
+                )
+                snapshot["source"] = TAIPEI_SOURCE
+                # Pass-by endpoints retain individual ETAs, not the whole snapshot.
+                for path in snapshot["paths"]:
+                    for stop in path["stops"]:
+                        for eta in stop["etas"]:
+                            eta["attribution"] = data.attribution
+                self._set_cached(routeid, snapshot)
+                refreshed.add(routeid)
+        for routeid in routes.keys() - refreshed:
+            self._revalidate_cached(routeid, stale=True)
+        return refreshed
 
     def _refresh_municipal_eta(
         self,
@@ -1714,7 +1753,9 @@ class RealtimeService:
         schedule_travel_time_update: Callable[[Callable[[], None]], None] | None = None,
         tdx_outage: bool = False,
     ) -> set[str]:
-        """Refresh eBus ETA separately from TDX validation and vehicle data."""
+        """Refresh municipal ETA separately from TDX validation and vehicle data."""
+        if tdx_outage and city == "Taipei" and self._taipei is not None:
+            return self._refresh_taipei_outage(static_routes)
         missing = {rid: route for rid, route in static_routes.items() if rid in remembered}
         items_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
         buses_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1793,7 +1834,7 @@ class RealtimeService:
         try:
             with get_connection(self.settings.db_path) as connection:
                 previous_state = None
-                if can_revalidate and all(snapshot is not None for snapshot in stale_snapshots.values()):
+                if can_revalidate and self._has_tdx_bodies(stale_snapshots):
                     previous_state = load_tdx_fetch_state(connection, resource_key)
 
                 response = self._fetch_tdx_batch_with_fallback_budget(
@@ -1811,7 +1852,7 @@ class RealtimeService:
         except requests.RequestException as error:
             if not self._allows_tdx_outage_fallback(city, error):
                 raise
-            LOGGER.warning("TDX realtime unavailable; trying Taichung eBus city=%s", city)
+            LOGGER.warning("TDX realtime unavailable; trying municipal ETA city=%s", city)
             self._refresh_municipal_eta(
                 city, static_routes, set(static_routes), tdx_outage=True,
             )
@@ -1918,7 +1959,7 @@ class RealtimeService:
         try:
             with get_connection(self.settings.db_path) as connection:
                 previous_state = None
-                if not force_refresh and can_revalidate and all(snapshot is not None for snapshot in stale_snapshots.values()):
+                if not force_refresh and can_revalidate and self._has_tdx_bodies(stale_snapshots):
                     previous_state = load_tdx_fetch_state(connection, resource_key)
 
                 response = self._fetch_tdx_batch_with_fallback_budget(
@@ -1936,7 +1977,7 @@ class RealtimeService:
         except requests.RequestException as error:
             if not self._allows_tdx_outage_fallback(city, error):
                 raise
-            LOGGER.warning("TDX realtime unavailable; trying Taichung eBus city=%s", city)
+            LOGGER.warning("TDX realtime unavailable; trying municipal ETA city=%s", city)
             refreshed = self._refresh_municipal_eta(
                 city, static_routes, set(static_routes), requested_routeid=requested_routeid,
                 on_route_ready=publish_eta if on_eta_ready is not None else None,
@@ -2437,12 +2478,18 @@ class RealtimeService:
                     snapshot["stale"] = True
         return snapshot
 
+    @staticmethod
+    def _has_tdx_bodies(snapshots: dict[str, dict[str, Any] | None]) -> bool:
+        # A TDX Last-Modified cannot validate a Taipei outage snapshot, even
+        # when an overlapping query replaced only one route in this batch.
+        return all(s is not None and s.get("source") != TAIPEI_SOURCE for s in snapshots.values())
+
     def _set_cached(self, routeid: str, snapshot: dict[str, Any]) -> None:
         with self._cache_lock:
             self._cache[routeid] = CacheEntry(
                 snapshot=snapshot,
                 expires_at=time.time() + self.settings.realtime_cache_ttl,
-                fetched_at=time.time(),
+                fetched_at=snapshot["updated_at"] if snapshot.get("source") == TAIPEI_SOURCE else time.time(),
             )
 
     def _revalidate_cached(self, routeid: str, *, stale: bool = False) -> None:

@@ -174,6 +174,8 @@ class Settings:
     # How long every ETA refresh for a city has to stay empty before alerting.
     # 0 turns the alert off.
     realtime_empty_alert_after_seconds: int = 900
+    # Opt-in Taipei City ETA only for temporary TDX failures, not empty 200s.
+    taipei_fallback_enabled: bool = False
     # Taichung realtime ETA fallback (app/taichung_ebus.py). When TDX's
     # Taichung ETA feed comes back empty for the whole city (2026-11/12), the
     # realtime service keeps serving arrival times from the city's public eBus
@@ -331,6 +333,7 @@ class Settings:
             realtime_empty_alert_after_seconds=int(
                 os.getenv("REALTIME_EMPTY_ALERT_AFTER_SECONDS", "900")
             ),
+            taipei_fallback_enabled=_env_bool(os.getenv("TAIPEI_FALLBACK_ENABLED"), False),
             taichung_fallback_enabled=_env_bool(
                 os.getenv("TAICHUNG_FALLBACK_ENABLED"), True
             ),
