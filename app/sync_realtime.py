@@ -117,6 +117,13 @@ class BusesCacheEntry:
 
 
 @dataclass
+class _ConditionalEtaBatch:
+    expires_at: float
+    missing: set[str]
+    native: set[str]
+
+
+@dataclass
 class _EbusRefresh:
     # Presence means a payload was fetched and adapted, even if it has no ETA.
     captured_at: dict[str, float | None] = field(default_factory=dict)
@@ -1145,7 +1152,7 @@ class RealtimeService:
         self._eta_first_lock = threading.Lock()
         # Used only under Taichung's city refresh lock. Conditional requests
         # must have a matching batch record, not just a persisted validator.
-        self._tdx_missing_routes: OrderedDict[str, tuple[float, set[str]]] = OrderedDict()
+        self._tdx_missing_routes: OrderedDict[str, _ConditionalEtaBatch] = OrderedDict()
         self._ebus_travel_observed_at: dict[str, float] = {}
         self._ebus_travel_lock = threading.Lock()
 
@@ -1592,7 +1599,11 @@ class RealtimeService:
                 except Exception:
                     LOGGER.warning("taichung ebus eta adapt failed routeid=%s", routeid)
                     continue
-                result.captured_at[routeid] = _to_float_or_none(payload.get("_fetched_at"))
+                # A null/missing GraphQL connection is not an authoritative
+                # empty timetable. Only a real edges list can replace an ETA.
+                estimates = payload.get("estimateTimes")
+                if isinstance(estimates, dict) and isinstance(estimates.get("edges"), list):
+                    result.captured_at[routeid] = _to_float_or_none(payload.get("_fetched_at"))
                 if eta_items:
                     items_by_route.setdefault(routeid, []).extend(eta_items)
                     result.covered.add(routeid)
@@ -1616,12 +1627,12 @@ class RealtimeService:
             return None
         now = time.time()
         while self._tdx_missing_routes:
-            key, (expires_at, _) = next(iter(self._tdx_missing_routes.items()))
-            if expires_at > now:
+            key, batch = next(iter(self._tdx_missing_routes.items()))
+            if batch.expires_at > now:
                 break
             self._tdx_missing_routes.pop(key)
         entry = self._tdx_missing_routes.get(resource_key)
-        return entry[1] if entry is not None else None
+        return entry.missing if entry is not None else None
 
     def _remember_tdx_missing(
         self, city: str, resource_key: str, static_routes: dict[str, Any],
@@ -1630,7 +1641,9 @@ class RealtimeService:
         if not self._taichung_fallback_active(city):
             return
         missing = {rid for rid in static_routes if not items_by_route.get(rid)}
-        self._tdx_missing_routes[resource_key] = (time.time() + REALTIME_MAX_AGE_SECONDS, missing)
+        self._tdx_missing_routes[resource_key] = _ConditionalEtaBatch(
+            time.time() + REALTIME_MAX_AGE_SECONDS, missing, static_routes.keys() - missing,
+        )
         self._tdx_missing_routes.move_to_end(resource_key)
         if len(self._tdx_missing_routes) > TAICHUNG_MAX_CONDITIONAL_BATCHES:
             self._tdx_missing_routes.popitem(last=False)
@@ -1666,7 +1679,31 @@ class RealtimeService:
 
             schedule_travel_time_update(persist_safely)
 
-    def _refresh_fallback_on_not_modified(
+    def _fetch_tdx_batch_with_fallback_budget(
+        self, city: str, routeids: list[str], *, if_modified_since: str | None,
+    ) -> TDXJSONResponse:
+        # A slow primary must not consume the entire deadline before the
+        # municipal provider can run. Preserve the regular budget elsewhere.
+        remaining = remaining_seconds()
+        if self._taichung_fallback_active(city) and remaining is not None:
+            reserve = min(2.0, remaining * 0.3)
+            with request_budget(remaining - reserve):
+                return self.client.fetch_estimated_time_of_arrival_batch(
+                    city, routeids, if_modified_since=if_modified_since,
+                )
+        return self.client.fetch_estimated_time_of_arrival_batch(
+            city, routeids, if_modified_since=if_modified_since,
+        )
+
+    def _allows_tdx_outage_fallback(self, city: str, error: requests.RequestException) -> bool:
+        if not self._taichung_fallback_active(city):
+            return False
+        if isinstance(error, (requests.Timeout, requests.ConnectionError)):
+            return True
+        status = error.response.status_code if error.response is not None else None
+        return status is not None and (status == 429 or 500 <= status < 600)
+
+    def _refresh_municipal_eta(
         self,
         city: str,
         static_routes: dict[str, dict[str, Any]],
@@ -1675,8 +1712,9 @@ class RealtimeService:
         requested_routeid: str | None = None,
         on_route_ready: Callable[[str, list[dict[str, Any]]], None] | None = None,
         schedule_travel_time_update: Callable[[Callable[[], None]], None] | None = None,
-    ) -> None:
-        """A 304 validates TDX ETA, not the eBus ETA or either GPS feed."""
+        tdx_outage: bool = False,
+    ) -> set[str]:
+        """Refresh eBus ETA separately from TDX validation and vehicle data."""
         missing = {rid: route for rid, route in static_routes.items() if rid in remembered}
         items_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
         buses_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1690,11 +1728,18 @@ class RealtimeService:
             priority_routeids=(requested_routeid,) if requested_routeid else (),
             on_route_ready=publish if on_route_ready is not None else None,
         )
+        if tdx_outage and result.captured_at:
+            # A later TDX 304 cannot validate the eBus body that replaced its
+            # original ETA. Invalidate every overlapping native batch, not just
+            # the current key: single-route and batch queries share the cache.
+            for key, batch in list(self._tdx_missing_routes.items()):
+                if not batch.native.isdisjoint(result.captured_at):
+                    del self._tdx_missing_routes[key]
         for routeid, static_route in static_routes.items():
             if routeid not in result.captured_at:
                 # Keep the old snapshot on fetch/adaptation failure or when the
                 # cap skipped it, without renewing the age of its observations.
-                self._revalidate_cached(routeid, stale=routeid in remembered)
+                self._revalidate_cached(routeid, stale=tdx_outage or routeid in remembered)
                 continue
             buses = _build_buses_payload(buses_by_route.get(routeid, []))
             if buses and self.route_buses_service is not None:
@@ -1710,8 +1755,9 @@ class RealtimeService:
                 snapshot, static_route, schedule_travel_time_update,
                 ebus_captured_at=result.captured_at[routeid],
             )
-        if missing and len(missing) == len(static_routes):
+        if not tdx_outage and missing and len(missing) == len(static_routes):
             self.empty_feed_monitor.record(city, missing, 0, fallback_covered_routeids=result.covered)
+        return set(result.captured_at)
 
     def _refresh_city_cache_for_routes(
         self,
@@ -1744,23 +1790,32 @@ class RealtimeService:
         resource_key = _batched_resource_key("realtime_eta", city, effective_routeids)
         remembered = self._known_tdx_missing(city, resource_key)
         can_revalidate = remembered is not None or not self._taichung_fallback_active(city)
-        with get_connection(self.settings.db_path) as connection:
-            previous_state = None
-            if can_revalidate and all(snapshot is not None for snapshot in stale_snapshots.values()):
-                previous_state = load_tdx_fetch_state(connection, resource_key)
+        try:
+            with get_connection(self.settings.db_path) as connection:
+                previous_state = None
+                if can_revalidate and all(snapshot is not None for snapshot in stale_snapshots.values()):
+                    previous_state = load_tdx_fetch_state(connection, resource_key)
 
-            response = self.client.fetch_estimated_time_of_arrival_batch(
-                city,
-                effective_routeids,
-                if_modified_since=None
-                if previous_state is None
-                else previous_state.get("last_modified"),
+                response = self._fetch_tdx_batch_with_fallback_budget(
+                    city,
+                    effective_routeids,
+                    if_modified_since=None
+                    if previous_state is None
+                    else previous_state.get("last_modified"),
+                )
+
+                checked_at = int(time.time())
+                _persist_fetch_state(connection, resource_key, response, checked_at, previous_state)
+                _prune_old_realtime_fetch_state(connection, checked_at)
+                connection.commit()
+        except requests.RequestException as error:
+            if not self._allows_tdx_outage_fallback(city, error):
+                raise
+            LOGGER.warning("TDX realtime unavailable; trying Taichung eBus city=%s", city)
+            self._refresh_municipal_eta(
+                city, static_routes, set(static_routes), tdx_outage=True,
             )
-
-            checked_at = int(time.time())
-            _persist_fetch_state(connection, resource_key, response, checked_at, previous_state)
-            _prune_old_realtime_fetch_state(connection, checked_at)
-            connection.commit()
+            return
 
         if response.not_modified:
             LOGGER.info(
@@ -1768,7 +1823,7 @@ class RealtimeService:
                 city,
                 len(effective_routeids),
             )
-            self._refresh_fallback_on_not_modified(city, static_routes, remembered or set())
+            self._refresh_municipal_eta(city, static_routes, remembered or set())
             return
 
         LOGGER.info(
@@ -1860,23 +1915,36 @@ class RealtimeService:
             except Exception as exc:
                 LOGGER.warning("early ETA unavailable routeid=%s error=%s", routeid, exc)
 
-        with get_connection(self.settings.db_path) as connection:
-            previous_state = None
-            if not force_refresh and can_revalidate and all(snapshot is not None for snapshot in stale_snapshots.values()):
-                previous_state = load_tdx_fetch_state(connection, resource_key)
+        try:
+            with get_connection(self.settings.db_path) as connection:
+                previous_state = None
+                if not force_refresh and can_revalidate and all(snapshot is not None for snapshot in stale_snapshots.values()):
+                    previous_state = load_tdx_fetch_state(connection, resource_key)
 
-            response = self.client.fetch_estimated_time_of_arrival_batch(
-                city,
-                effective_routeids,
-                if_modified_since=None
-                if force_refresh or previous_state is None
-                else previous_state.get("last_modified"),
+                response = self._fetch_tdx_batch_with_fallback_budget(
+                    city,
+                    effective_routeids,
+                    if_modified_since=None
+                    if force_refresh or previous_state is None
+                    else previous_state.get("last_modified"),
+                )
+
+                checked_at = int(time.time())
+                _persist_fetch_state(connection, resource_key, response, checked_at, previous_state)
+                _prune_old_realtime_fetch_state(connection, checked_at)
+                connection.commit()
+        except requests.RequestException as error:
+            if not self._allows_tdx_outage_fallback(city, error):
+                raise
+            LOGGER.warning("TDX realtime unavailable; trying Taichung eBus city=%s", city)
+            refreshed = self._refresh_municipal_eta(
+                city, static_routes, set(static_routes), requested_routeid=requested_routeid,
+                on_route_ready=publish_eta if on_eta_ready is not None else None,
+                schedule_travel_time_update=schedule_travel_time_update, tdx_outage=True,
             )
-
-            checked_at = int(time.time())
-            _persist_fetch_state(connection, resource_key, response, checked_at, previous_state)
-            _prune_old_realtime_fetch_state(connection, checked_at)
-            connection.commit()
+            if requested_routeid not in refreshed:
+                raise
+            return
         eta_done_at = time.perf_counter()
 
         if response.not_modified:
@@ -1890,7 +1958,7 @@ class RealtimeService:
                 "realtime refresh timing city=%s routes=%s status=304 eta_stage_ms=%.1f",
                 city, len(effective_routeids), (eta_done_at - started_at) * 1000,
             )
-            self._refresh_fallback_on_not_modified(
+            self._refresh_municipal_eta(
                 city, static_routes, remembered or set(), requested_routeid=requested_routeid,
                 on_route_ready=publish_eta if on_eta_ready is not None else None,
                 schedule_travel_time_update=schedule_travel_time_update,
