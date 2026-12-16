@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
+import logging
 import re
 import secrets
 import threading
@@ -13,11 +14,12 @@ import uuid
 
 import requests
 
+from app import apple_auth
 from app.config import Settings
 from app.db import get_connection
 
 
-AuthProvider = Literal["discord", "google"]
+AuthProvider = Literal["discord", "google", "apple"]
 AuthPlatform = Literal["web", "app"]
 
 ALLOWED_ROLES = {"admin", "mod", "user"}
@@ -32,6 +34,12 @@ GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
 GOOGLE_ME_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 AUTH_REQUEST_TIMEOUT_SECONDS = 10
 SNOWFLAKE_EPOCH_MS = 1_704_067_200_000  # 2024-01-01T00:00:00Z
+# Revocations sent per run after an account deletion or merge. Failed ones stay
+# queued and are retried by the next run.
+APPLE_REVOCATION_BATCH_SIZE = 20
+APPLE_REVOCATION_MAX_ATTEMPTS = 20
+
+logger = logging.getLogger(__name__)
 
 
 class AuthError(Exception):
@@ -595,6 +603,149 @@ def complete_google_native_login(
     )
 
 
+def complete_apple_native_login(
+    settings: Settings,
+    *,
+    identity_token: str,
+    raw_nonce: str,
+    authorization_code: str,
+    device_key: str,
+    device_name: str | None = None,
+    display_name: str | None = None,
+) -> AuthLoginResult:
+    normalized_device_key = validate_device_key(device_key)
+    apple_identity = _verify_apple_identity(
+        settings, identity_token=identity_token, raw_nonce=raw_nonce
+    )
+    identity = _apple_oauth_identity(apple_identity, display_name)
+    refresh_token = _exchange_apple_code(
+        settings, identity=apple_identity, authorization_code=authorization_code
+    )
+    result = _upsert_login(
+        settings,
+        identity=identity,
+        device_key=normalized_device_key,
+        redirect_uri=DEFAULT_APP_REDIRECT_URI,
+        device_name=device_name,
+    )
+    _store_apple_refresh_token(settings, identity=apple_identity, refresh_token=refresh_token)
+    if result.display_name is None:
+        # Apple only sends the name on the first authorization; report the
+        # stored one instead of an empty name on later sign-ins.
+        result = replace(result, display_name=_stored_display_name(settings, identity))
+    return result
+
+
+def link_apple_identity(
+    settings: Settings,
+    *,
+    target_account_id: int,
+    identity_token: str,
+    raw_nonce: str,
+    authorization_code: str,
+    display_name: str | None = None,
+) -> AuthLinkResult:
+    apple_identity = _verify_apple_identity(
+        settings, identity_token=identity_token, raw_nonce=raw_nonce
+    )
+    refresh_token = _exchange_apple_code(
+        settings, identity=apple_identity, authorization_code=authorization_code
+    )
+    result = link_oauth_identity(
+        settings,
+        target_account_id=target_account_id,
+        identity=_apple_oauth_identity(apple_identity, display_name),
+        redirect_uri="",
+    )
+    _store_apple_refresh_token(settings, identity=apple_identity, refresh_token=refresh_token)
+    return result
+
+
+def _verify_apple_identity(
+    settings: Settings,
+    *,
+    identity_token: str,
+    raw_nonce: str,
+) -> apple_auth.AppleIdentity:
+    try:
+        return apple_auth.verify_identity_token(
+            settings, identity_token=identity_token, raw_nonce=raw_nonce
+        )
+    except apple_auth.AppleAuthError as exc:
+        raise AuthError(exc.message, status_code=exc.status_code) from exc
+
+
+def _apple_oauth_identity(
+    identity: apple_auth.AppleIdentity,
+    display_name: str | None,
+) -> OAuthIdentity:
+    return OAuthIdentity(
+        provider="apple",
+        provider_user_id=identity.subject,
+        email=identity.email,
+        display_name=(display_name or "").strip()[:200] or None,
+        avatar_url=None,
+    )
+
+
+def _exchange_apple_code(
+    settings: Settings,
+    *,
+    identity: apple_auth.AppleIdentity,
+    authorization_code: str,
+) -> str | None:
+    try:
+        return apple_auth.exchange_authorization_code(
+            settings, identity=identity, authorization_code=authorization_code
+        )
+    except apple_auth.AppleAuthError as exc:
+        # Sign-in is already verified by the identity token. Without a refresh
+        # token only the revocation on account deletion is lost, so do not
+        # turn an Apple hiccup into a failed sign-in.
+        logger.warning("Sign in with Apple code exchange failed: %s", exc.message)
+        return None
+
+
+def _store_apple_refresh_token(
+    settings: Settings,
+    *,
+    identity: apple_auth.AppleIdentity,
+    refresh_token: str | None,
+) -> None:
+    if not refresh_token:
+        return
+    now = int(time.time())
+    with get_connection(settings.app_db_path) as connection:
+        # Signing in again replaces the stored token without revoking the old
+        # one: revoking any token ends the whole authorization for the app.
+        connection.execute(
+            """
+            INSERT INTO account_apple_tokens
+                (provider, provider_user_id, client_id, refresh_token, created_at, updated_at)
+            VALUES ('apple', ?, ?, ?, ?, ?)
+            ON CONFLICT(provider_user_id) DO UPDATE SET
+                client_id = excluded.client_id,
+                refresh_token = excluded.refresh_token,
+                updated_at = excluded.updated_at
+            """,
+            (identity.subject, identity.client_id, refresh_token, now, now),
+        )
+        connection.commit()
+
+
+def _stored_display_name(settings: Settings, identity: OAuthIdentity) -> str | None:
+    with get_connection(settings.app_db_path) as connection:
+        row = connection.execute(
+            """
+            SELECT display_name
+            FROM account_oauth_identities
+            WHERE provider = ? AND provider_user_id = ?
+            """,
+            (identity.provider, identity.provider_user_id),
+        ).fetchone()
+    return row["display_name"] if row is not None else None
+
+
 def _exchange_code_for_identity(
     settings: Settings,
     *,
@@ -1080,7 +1231,7 @@ def confirm_account_merge(
                 "UPDATE auth_pending_account_merges SET consumed_at = ? WHERE token_hash = ?",
                 (now, _sha256(merge_token)),
             )
-            connection.execute("DELETE FROM accounts WHERE id = ?", (source_account_id,))
+            _delete_account_rows(connection, account_id=source_account_id, now=now)
             connection.commit()
         except Exception:
             connection.rollback()
@@ -1209,6 +1360,177 @@ def revoke_all_tokens(settings: Settings, principal: AuthPrincipal) -> None:
             (now, principal.account_id),
         )
         connection.commit()
+
+
+def delete_account(settings: Settings, principal: AuthPrincipal) -> None:
+    """Delete the account and everything stored for it.
+
+    Every account table cascades from ``accounts``; Apple refresh tokens are
+    moved to the revocation queue first so Apple can still be told after the
+    rows are gone. Callers run ``process_apple_token_revocations`` afterwards,
+    outside the request, because each revocation is a network call to Apple.
+    """
+    now = int(time.time())
+    with get_connection(settings.app_db_path) as connection:
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            account_row = connection.execute(
+                "SELECT 1 FROM accounts WHERE id = ?",
+                (principal.account_id,),
+            ).fetchone()
+            if account_row is None:
+                raise AuthError("Authentication required.", status_code=401)
+            _delete_account_rows(connection, account_id=principal.account_id, now=now)
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+
+def _delete_account_rows(connection: Any, *, account_id: int, now: int) -> None:
+    connection.execute(
+        """
+        INSERT INTO apple_token_revocations (client_id, refresh_token, created_at)
+        SELECT t.client_id, t.refresh_token, ?
+        FROM account_apple_tokens t
+        JOIN account_oauth_identities i
+          ON i.provider = t.provider
+         AND i.provider_user_id = t.provider_user_id
+        WHERE i.account_id = ?
+        """,
+        (now, account_id),
+    )
+    connection.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+
+
+def process_apple_token_revocations(settings: Settings) -> int:
+    """Revoke queued Apple refresh tokens. Returns how many were revoked."""
+    if not apple_auth.revocation_configured(settings):
+        return 0
+    with get_connection(settings.app_db_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT id, client_id, refresh_token
+            FROM apple_token_revocations
+            WHERE attempts < ?
+            ORDER BY id
+            LIMIT ?
+            """,
+            (APPLE_REVOCATION_MAX_ATTEMPTS, APPLE_REVOCATION_BATCH_SIZE),
+        ).fetchall()
+
+    revoked = 0
+    for row in rows:
+        succeeded = apple_auth.revoke_refresh_token(
+            settings,
+            client_id=row["client_id"],
+            refresh_token=row["refresh_token"],
+        )
+        with get_connection(settings.app_db_path) as connection:
+            if succeeded:
+                connection.execute(
+                    "DELETE FROM apple_token_revocations WHERE id = ?",
+                    (row["id"],),
+                )
+                revoked += 1
+            else:
+                connection.execute(
+                    """
+                    UPDATE apple_token_revocations
+                    SET attempts = attempts + 1, last_attempt_at = ?
+                    WHERE id = ?
+                    """,
+                    (int(time.time()), row["id"]),
+                )
+            connection.commit()
+    return revoked
+
+
+# Apple's docs name the event "account-delete"; deliveries have been seen as
+# "account-deleted". Both mean the Apple ID itself is gone.
+APPLE_ID_DELETED_EVENTS = frozenset({"account-delete", "account-deleted"})
+
+
+def handle_apple_notification(settings: Settings, *, payload: str) -> list[str]:
+    """Apply a Sign in with Apple server-to-server notification.
+
+    consent-revoked: the user stopped using their Apple ID with the app. The
+    stored refresh token is already dead, and the account is signed out on
+    every device, as Apple asks. The Apple ID stays linked, so signing in with
+    it again returns to the same account.
+
+    account-delete(d): the Apple ID is gone for good. Its sign-in is removed,
+    and an account left with no way to sign in is deleted.
+
+    Email relay events change nothing stored here. Every case is safe to run
+    again; Apple has been seen delivering the same event repeatedly.
+    """
+    try:
+        events = apple_auth.verify_notification(settings, payload=payload)
+    except apple_auth.AppleAuthError as exc:
+        raise AuthError(exc.message, status_code=exc.status_code) from exc
+    now = int(time.time())
+    with get_connection(settings.app_db_path) as connection:
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            for event in events:
+                if event.type == "consent-revoked":
+                    _apple_consent_revoked(connection, subject=event.subject, now=now)
+                elif event.type in APPLE_ID_DELETED_EVENTS:
+                    _apple_id_deleted(connection, subject=event.subject, now=now)
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+    return [event.type for event in events]
+
+
+def _apple_account_id(connection: Any, subject: str) -> int | None:
+    row = connection.execute(
+        """
+        SELECT account_id
+        FROM account_oauth_identities
+        WHERE provider = 'apple' AND provider_user_id = ?
+        """,
+        (subject,),
+    ).fetchone()
+    return int(row["account_id"]) if row is not None else None
+
+
+def _apple_consent_revoked(connection: Any, *, subject: str, now: int) -> None:
+    connection.execute(
+        "DELETE FROM account_apple_tokens WHERE provider_user_id = ?",
+        (subject,),
+    )
+    account_id = _apple_account_id(connection, subject)
+    if account_id is None:
+        return
+    connection.execute(
+        """
+        UPDATE account_device_tokens
+        SET revoked_at = ?
+        WHERE account_id = ? AND revoked_at IS NULL
+        """,
+        (now, account_id),
+    )
+
+
+def _apple_id_deleted(connection: Any, *, subject: str, now: int) -> None:
+    account_id = _apple_account_id(connection, subject)
+    if account_id is None:
+        return
+    # The stored refresh token goes with the identity (ON DELETE CASCADE);
+    # there is nothing left at Apple to revoke.
+    connection.execute(
+        "DELETE FROM account_oauth_identities WHERE provider = 'apple' AND provider_user_id = ?",
+        (subject,),
+    )
+    remaining = connection.execute(
+        "SELECT 1 FROM account_oauth_identities WHERE account_id = ? LIMIT 1",
+        (account_id,),
+    ).fetchone()
+    if remaining is None:
+        _delete_account_rows(connection, account_id=account_id, now=now)
 
 
 def get_device_key(settings: Settings, device_id: int) -> str:
@@ -1418,15 +1740,27 @@ def _upsert_oauth_identity_row(
     identity: OAuthIdentity,
     now: int,
 ) -> None:
-    connection.execute(
+    # Apple sends the name only on the first authorization and may leave the
+    # email out later, so an Apple sign-in keeps what is already stored.
+    profile_update = (
         """
+            email = COALESCE(excluded.email, account_oauth_identities.email),
+            display_name = COALESCE(excluded.display_name, account_oauth_identities.display_name),
+        """
+        if identity.provider == "apple"
+        else """
+            email = excluded.email,
+            display_name = excluded.display_name,
+        """
+    )
+    connection.execute(
+        f"""
         INSERT INTO account_oauth_identities
             (provider, provider_user_id, account_id, email, display_name, avatar_url, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(provider, provider_user_id) DO UPDATE SET
             account_id = excluded.account_id,
-            email = excluded.email,
-            display_name = excluded.display_name,
+            {profile_update.strip()}
             avatar_url = excluded.avatar_url,
             updated_at = excluded.updated_at
         """,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
@@ -17,6 +17,7 @@ from app.auth_service import (
     build_error_redirect_url,
     build_link_redirect_url,
     build_login_redirect_url,
+    complete_apple_native_login,
     complete_google_native_login,
     complete_oauth_flow,
     confirm_account_merge,
@@ -24,9 +25,13 @@ from app.auth_service import (
     create_link_oauth_state_context,
     consume_oauth_state,
     default_redirect_uri,
+    delete_account,
     get_device_key,
     get_pending_account_merge,
+    handle_apple_notification,
+    link_apple_identity,
     normalize_redirect_uri,
+    process_apple_token_revocations,
     revoke_all_tokens,
     revoke_token,
     validate_device_key,
@@ -44,6 +49,25 @@ class GoogleNativeLoginRequest(BaseModel):
     id_token: str = Field(min_length=1)
     device_key: str = Field(min_length=1)
     device_name: str = Field(default="")
+
+
+class AppleCredentialRequest(BaseModel):
+    identity_token: str = Field(min_length=1, max_length=8192)
+    # The raw nonce; the identity token carries its SHA-256.
+    nonce: str = Field(min_length=1, max_length=256)
+    authorization_code: str = Field(default="", max_length=2048)
+    # Apple shares the user's name only on the first authorization.
+    display_name: str = Field(default="", max_length=200)
+
+
+class AppleNativeLoginRequest(AppleCredentialRequest):
+    device_key: str = Field(min_length=1)
+    device_name: str = Field(default="")
+
+
+class AppleNotificationRequest(BaseModel):
+    # Apple's server-to-server notification: a JWT signed with Apple's keys.
+    payload: str = Field(min_length=1, max_length=16384)
 
 
 class OAuthLinkStartRequest(BaseModel):
@@ -144,6 +168,73 @@ def google_native_login(request: Request, payload: GoogleNativeLoginRequest) -> 
     return _login_result_payload(result)
 
 
+@router.post("/api/v1/auth/apple-native")
+def apple_native_login(request: Request, payload: AppleNativeLoginRequest) -> dict[str, str]:
+    try:
+        result = complete_apple_native_login(
+            request.app.state.settings,
+            identity_token=payload.identity_token,
+            raw_nonce=payload.nonce,
+            authorization_code=payload.authorization_code,
+            device_key=payload.device_key,
+            device_name=payload.device_name.strip() or None,
+            display_name=payload.display_name.strip() or None,
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return _login_result_payload(result)
+
+
+@router.post("/api/v1/auth/link/apple")
+def link_apple(request: Request, payload: AppleCredentialRequest) -> dict[str, object]:
+    principal = get_request_principal(request)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    try:
+        result = link_apple_identity(
+            request.app.state.settings,
+            target_account_id=principal.account_id,
+            identity_token=payload.identity_token,
+            raw_nonce=payload.nonce,
+            authorization_code=payload.authorization_code,
+            display_name=payload.display_name.strip() or None,
+        )
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {
+        "ok": True,
+        "status": result.status,
+        "provider": result.provider,
+        "merge_token": result.merge_token or "",
+    }
+
+
+@router.post("/api/v1/auth/apple-notifications")
+def apple_notifications(request: Request, body: AppleNotificationRequest) -> dict[str, object]:
+    """Server-to-Server Notification Endpoint set on the App ID in the Apple
+    Developer portal: Apple calls it when someone stops using their Apple ID
+    with the app or deletes the Apple ID."""
+    try:
+        handle_apple_notification(request.app.state.settings, payload=body.payload)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"ok": True}
+
+
+@router.delete("/api/v1/auth/account")
+def auth_delete_account(request: Request, background_tasks: BackgroundTasks) -> dict[str, object]:
+    principal = get_request_principal(request)
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    try:
+        delete_account(request.app.state.settings, principal)
+    except AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    # Revoke after the response; Apple being slow must not hold up deletion.
+    background_tasks.add_task(process_apple_token_revocations, request.app.state.settings)
+    return {"ok": True}
+
+
 @router.get("/api/v1/auth/me")
 def auth_me(request: Request) -> dict[str, object]:
     principal = get_request_principal(request)
@@ -203,6 +294,7 @@ def auth_link_pending(
 def auth_link_confirm(
     request: Request,
     payload: AccountMergeConfirmRequest,
+    background_tasks: BackgroundTasks,
 ) -> dict[str, object]:
     principal = get_request_principal(request)
     if principal is None:
@@ -215,6 +307,8 @@ def auth_link_confirm(
         )
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    # The merged-away account may have had an Apple sign-in to revoke.
+    background_tasks.add_task(process_apple_token_revocations, request.app.state.settings)
     return {
         "ok": True,
         "status": result.status,

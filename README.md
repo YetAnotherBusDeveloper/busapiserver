@@ -299,6 +299,11 @@ FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣�
 | `GOOGLE_OAUTH_CLIENT_ID` | Google OAuth Web Client ID | — |
 | `GOOGLE_OAUTH_CLIENT_SECRET` | Google OAuth Web Client Secret | — |
 | `GOOGLE_NATIVE_OAUTH_CLIENT_IDS` | 逗號分隔，Android／iOS 原生 Google Sign-In 允許的 ID token `aud` | *(空)* |
+| `APPLE_SIGN_IN_CLIENT_IDS` | 逗號分隔，Sign in with Apple 允許的 identity token `aud`（App 的 Bundle ID） | `tw.avianjay.taiwanbus.flutter` |
+| `APPLE_TEAM_ID` | Apple Developer Team ID | *(未設定)* |
+| `APPLE_SIGN_IN_KEY_ID` | Sign in with Apple 金鑰（.p8）的 Key ID | *(未設定)* |
+| `APPLE_SIGN_IN_PRIVATE_KEY` | .p8 金鑰內容（單行時可用 `\n` 表示換行） | *(未設定)* |
+| `APPLE_SIGN_IN_PRIVATE_KEY_PATH` | .p8 金鑰檔路徑，`APPLE_SIGN_IN_PRIVATE_KEY` 未設定時使用 | *(未設定)* |
 | `APP_PUBLIC_BASE_URL` | App／Web 前端的對外網址 | `https://busapp.avianjay.sbs` |
 
 `GOOGLE_OAUTH_CLIENT_ID` 也會被接受為原生 Google ID token 的合法 audience，方便 App 以 Web Client ID 作為 `serverClientId` 使用。
@@ -798,6 +803,24 @@ Bundle ID: tw.avianjay.taiwanbus.flutter
 
 Android／iOS 的 OAuth client 不需要設定 Authorized redirect URI。Android client ID 也不需要寫進 Dart 程式碼，Google Cloud 會依 package name 與 SHA 指紋自動比對。
 
+### Sign in with Apple
+
+App Store 版的 iOS App 提供 Sign in with Apple。App 以原生介面取得 identity token 後呼叫 `POST /api/v1/auth/apple-native`（登入）或 `POST /api/v1/auth/link/apple`（連結到目前帳號），伺服器以 Apple 公鑰驗證 token 與 nonce。
+
+只驗證登入不需要金鑰。若設定了 `APPLE_TEAM_ID`、`APPLE_SIGN_IN_KEY_ID` 與 .p8 金鑰，伺服器會用授權碼換取 refresh token，並在帳號刪除時向 Apple 撤銷，符合 App Store 審查指南 5.1.1(v)。.p8 金鑰絕對不能放進 repo。
+
+在 Apple Developer 的 App ID → Sign in with Apple → Configure，將 Server-to-Server Notification Endpoint 設為：
+
+```text
+https://bus.avianjay.sbs/api/v1/auth/apple-notifications
+```
+
+使用者在 iPhone 設定中停止讓 App 使用 Apple ID（`consent-revoked`）時，該帳號所有裝置會被登出，但 Apple ID 仍保持連結；刪除 Apple ID（`account-delete`）時會移除這個登入方式，若帳號已沒有其他登入方式則整個帳號一併刪除。
+
+### 刪除帳號
+
+`DELETE /api/v1/auth/account` 會刪除目前登入的帳號與所有屬於它的資料（同步資料、意見回饋、裝置、AI 收藏授權等）。App 的帳號頁面與網頁版 `/account` 都有刪除按鈕。
+
 ### Redirect 白名單
 
 API 伺服器只接受導向以下位址：
@@ -956,9 +979,11 @@ App 的「設定」中有一個帳號頁面，可用來：
 ```text
 使用 Discord 登入
 使用 Google 登入
-將 Discord 或 Google 連結到目前的裝置帳號
+使用 Apple 登入（App Store 版 iOS）
+將 Discord、Google 或 Apple 連結到目前的裝置帳號
 重新整理已連結的登入方式狀態
 只登出目前這台裝置
+永久刪除帳號
 ```
 
 ## 資料同步與版本控制
