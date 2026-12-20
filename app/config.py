@@ -121,6 +121,25 @@ def _split_csv(value: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(items) or default
 
 
+def _load_apple_private_key() -> str | None:
+    """Read the Sign in with Apple .p8 key from the environment.
+
+    APPLE_SIGN_IN_PRIVATE_KEY holds the PEM text (a literal ``\\n`` is accepted
+    for single-line .env values); APPLE_SIGN_IN_PRIVATE_KEY_PATH points at the
+    .p8 file instead.
+    """
+    inline = os.getenv("APPLE_SIGN_IN_PRIVATE_KEY", "").strip()
+    if inline:
+        return inline.replace("\\n", "\n")
+    path = os.getenv("APPLE_SIGN_IN_PRIVATE_KEY_PATH", "").strip()
+    if not path:
+        return None
+    try:
+        return Path(path).read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
 @dataclass(frozen=True)
 class Settings:
     project_dir: Path
@@ -148,6 +167,14 @@ class Settings:
     google_oauth_client_secret: str | None
     google_native_oauth_client_ids: tuple[str, ...]
     app_public_base_url: str = "https://busapp.avianjay.sbs"
+    # Sign in with Apple. The client ids are the iOS bundle ids an identity
+    # token may be issued for. Team id, key id and the .p8 private key are only
+    # needed to exchange authorization codes and revoke tokens when an account
+    # is deleted; sign-in itself works without them.
+    apple_sign_in_client_ids: tuple[str, ...] = ("tw.avianjay.taiwanbus.flutter",)
+    apple_team_id: str | None = None
+    apple_sign_in_key_id: str | None = None
+    apple_sign_in_private_key: str | None = None
     fcm_project_id: str = "yabus-111c1"
     fcm_service_account_json: str | None = None
     fcm_service_account_json_path: str | None = None
@@ -286,6 +313,13 @@ class Settings:
                 os.getenv("GOOGLE_NATIVE_OAUTH_CLIENT_IDS"),
                 (),
             ),
+            apple_sign_in_client_ids=_split_csv(
+                os.getenv("APPLE_SIGN_IN_CLIENT_IDS"),
+                ("tw.avianjay.taiwanbus.flutter",),
+            ),
+            apple_team_id=os.getenv("APPLE_TEAM_ID", "").strip() or None,
+            apple_sign_in_key_id=os.getenv("APPLE_SIGN_IN_KEY_ID", "").strip() or None,
+            apple_sign_in_private_key=_load_apple_private_key(),
             app_public_base_url=os.getenv(
                 "APP_PUBLIC_BASE_URL",
                 "https://busapp.avianjay.sbs",
