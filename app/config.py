@@ -168,13 +168,13 @@ class Settings:
     google_native_oauth_client_ids: tuple[str, ...]
     app_public_base_url: str = "https://busapp.avianjay.sbs"
     # Sign in with Apple. The client ids are the iOS bundle ids an identity
-    # token may be issued for. Team id, key id and the .p8 private key are only
-    # needed to exchange authorization codes and revoke tokens when an account
-    # is deleted; sign-in itself works without them.
+    # token may be issued for. Code exchange, revocation and APNs share the
+    # same team/key pair; verifying sign-in itself works without it.
     apple_sign_in_client_ids: tuple[str, ...] = ("tw.avianjay.taiwanbus.flutter",)
     apple_team_id: str | None = None
     apple_sign_in_key_id: str | None = None
     apple_sign_in_private_key: str | None = None
+    apns_topic: str = "tw.avianjay.taiwanbus.flutter"
     fcm_project_id: str = "yabus-111c1"
     fcm_service_account_json: str | None = None
     fcm_service_account_json_path: str | None = None
@@ -320,6 +320,7 @@ class Settings:
             apple_team_id=os.getenv("APPLE_TEAM_ID", "").strip() or None,
             apple_sign_in_key_id=os.getenv("APPLE_SIGN_IN_KEY_ID", "").strip() or None,
             apple_sign_in_private_key=_load_apple_private_key(),
+            apns_topic=os.getenv("APNS_TOPIC", "tw.avianjay.taiwanbus.flutter").strip(),
             app_public_base_url=os.getenv(
                 "APP_PUBLIC_BASE_URL",
                 "https://busapp.avianjay.sbs",

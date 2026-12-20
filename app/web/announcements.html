@@ -302,7 +302,7 @@
       <div id="pushField" style="margin-top: 8px;">
         <label style="display: flex; align-items: center; gap: 12px; cursor: pointer; color: var(--md-sys-color-on-surface);">
           <md-switch id="fSendPush"></md-switch>
-          <span>建立後立即發送 FCM 推播（僅 Android / Web）</span>
+          <span>建立後立即發送推播（iOS／Android／Web）</span>
         </label>
       </div>
       
@@ -381,7 +381,7 @@
     function describePushResult(result) {
       if (!result || !result.attempted) return "";
       if (result.skipped) {
-        return `推播未送出：${result.reason || "沒有符合的裝置或尚未完成 FCM 設定。"}`
+        return `推播未送出：${result.reason || "沒有符合的裝置或尚未完成推播設定。"}`
       }
       const summary = `推播結果：成功 ${result.sent || 0}，失敗 ${result.failed || 0}`;
       if (result.invalidated) {

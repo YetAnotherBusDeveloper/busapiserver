@@ -391,6 +391,13 @@ CREATE INDEX IF NOT EXISTS idx_announcement_push_tokens_platform
 CREATE INDEX IF NOT EXISTS idx_announcement_push_tokens_last_seen_at
     ON announcement_push_tokens(last_seen_at DESC);
 
+CREATE TABLE IF NOT EXISTS announcement_apns_tokens (
+    token        TEXT NOT NULL,
+    environment  TEXT NOT NULL CHECK (environment IN ('sandbox', 'production')),
+    last_seen_ms INTEGER NOT NULL,
+    PRIMARY KEY (token, environment)
+);
+
 CREATE TABLE IF NOT EXISTS announcement_reactions (
     announcement_id TEXT    NOT NULL,
     account_id      INTEGER NOT NULL,
@@ -596,6 +603,7 @@ APP_TABLES = (
     "request_analytics",
     "announcements",
     "announcement_push_tokens",
+    "announcement_apns_tokens",
     "announcement_reactions",
     "feedbacks",
     "account_sync_documents",

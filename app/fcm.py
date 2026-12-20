@@ -7,11 +7,12 @@ from typing import Any
 
 import requests
 
+from app.apns import apns_configured, send_apns_announcement
 from app.config import Settings
 from app.db import get_connection
 
-
-_PUSH_PLATFORMS = ("android", "web")
+_FCM_PLATFORMS = ("android", "web")
+_PUSH_PLATFORMS = (*_FCM_PLATFORMS, "ios")
 _FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 
 
@@ -26,7 +27,7 @@ def register_announcement_push_token(
     normalized_platform = platform.strip().lower()
     if not normalized_token:
         raise ValueError("Push token must not be empty.")
-    if normalized_platform not in _PUSH_PLATFORMS:
+    if normalized_platform not in _FCM_PLATFORMS:
         raise ValueError("Unsupported push platform.")
 
     now = int(time.time())
@@ -68,8 +69,12 @@ def announcement_push_public_config(settings: Settings) -> dict[str, Any]:
         "measurementId": settings.fcm_web_measurement_id,
         "vapidKey": settings.fcm_web_vapid_key,
     }
+    fcm_enabled = _has_service_account_credentials(settings)
+    apns_enabled = apns_configured(settings)
     return {
-        "enabled": _has_service_account_credentials(settings),
+        "enabled": fcm_enabled or apns_enabled,
+        "fcm_enabled": fcm_enabled,
+        "apns_enabled": apns_enabled,
         "app_base_url": settings.app_public_base_url,
         "project_id": settings.fcm_project_id,
         "web_enabled": _web_push_is_configured(settings),
@@ -89,9 +94,40 @@ def send_announcement_push(
             "failed": 0,
             "invalidated": 0,
             "skipped": True,
-            "reason": "Announcement targets do not include android or web.",
+            "reason": "Announcement targets do not include android, web or ios.",
         }
 
+    fcm_platforms = tuple(p for p in push_platforms if p in _FCM_PLATFORMS)
+    if "ios" not in push_platforms:
+        return _send_fcm_announcement(settings, announcement, fcm_platforms)
+    ios = send_apns_announcement(settings, announcement)
+    if not fcm_platforms:
+        return ios
+    fcm = _send_fcm_announcement(settings, announcement, fcm_platforms)
+    if ios["skipped"] and not fcm["skipped"]:
+        return fcm
+    if fcm["skipped"] and not ios["skipped"]:
+        return ios
+
+    result = {
+        "attempted": True,
+        "skipped": ios["skipped"] and fcm["skipped"],
+        **{key: ios[key] + fcm[key] for key in ("sent", "failed", "invalidated")},
+    }
+    errors = ios.get("errors", []) + fcm.get("errors", [])
+    if errors:
+        result["errors"] = errors[:10]
+    reasons = [r["reason"] for r in (ios, fcm) if r.get("reason")]
+    if reasons:
+        result["reason"] = " ".join(reasons)
+    return result
+
+
+def _send_fcm_announcement(
+    settings: Settings,
+    announcement: dict[str, Any],
+    push_platforms: tuple[str, ...],
+) -> dict[str, Any]:
     if not _has_service_account_credentials(settings):
         return {
             "attempted": True,
@@ -145,13 +181,12 @@ def send_announcement_push(
                 json=payload,
                 timeout=20,
             )
-        except requests.RequestException as exc:
+        except requests.RequestException:
             failed += 1
             errors.append(
                 {
-                    "token": entry["token"],
                     "platform": entry["platform"],
-                    "error": str(exc),
+                    "error": "FCM request failed.",
                 }
             )
             continue
@@ -164,9 +199,8 @@ def send_announcement_push(
         error_code, error_message = _extract_fcm_error(response)
         errors.append(
             {
-                "token": entry["token"],
                 "platform": entry["platform"],
-                "error": error_message,
+                "error": error_message.replace(entry["token"], "[redacted]"),
                 "code": error_code,
             }
         )
@@ -308,8 +342,8 @@ def _build_access_token(settings: Settings) -> tuple[str | None, str | None]:
             scopes=[_FCM_SCOPE],
         )
         credentials.refresh(GoogleAuthRequest())
-    except Exception as exc:
-        return None, f"FCM credential refresh failed: {exc}"
+    except Exception:  # noqa: BLE001 - don't include credential or response text
+        return None, "FCM credential refresh failed."
 
     token = credentials.token
     if not token:
