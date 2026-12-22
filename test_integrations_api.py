@@ -24,7 +24,14 @@ from fastapi.testclient import TestClient
 
 from app import db
 from app.api.integrations import router as integrations_router
-from app.auth_service import OAuthIdentity, _upsert_login, confirm_account_merge, link_oauth_identity
+from app.auth_service import (
+    OAuthIdentity,
+    _upsert_login,
+    authenticate_token,
+    confirm_account_merge,
+    delete_account,
+    link_oauth_identity,
+)
 from app.config import Settings
 from app.db import get_connection, init_app_db, init_db
 from app.integrations import push as push_module
@@ -1394,6 +1401,33 @@ class RevocationTests(IntegrationApiTestBase):
 
     def test_lease_rechecks_that_the_account_still_owns_the_identity(self) -> None:
         self.assert_lease_drops_queued_dm_after("DELETE FROM account_oauth_identities WHERE provider = 'discord'")
+
+    def test_account_deletion_erases_outbox_and_only_its_own_link_requests(self) -> None:
+        self.create_reminder(["discord", "app"])
+        self.assertEqual(self.fire(), 1)
+        self.assertEqual(len(self.lease()), 1)
+        self.report(self.create_trip(), "delivered")
+        self.assertEqual(len(self.event_rows()), 2)  # one leased, one pending
+        for subject in (ALICE_DISCORD, MALLORY_DISCORD):
+            response = self.client.post(
+                "/api/v1/integrations/discord/link-requests", headers=self.bot(),
+                json={"discord_user_id": subject},
+            )
+            self.assertEqual(response.status_code, 200)
+
+        principal = authenticate_token(self.settings, self.alice.token)
+        self.assertIsNotNone(principal)
+        delete_account(self.settings, principal)
+        # No reliance on a running bot to lease or garbage-collect deleted data.
+        self.assertEqual(len(self.event_rows()), 0)
+        with get_connection(self.settings.app_db_path) as connection:
+            subjects = connection.execute("SELECT external_user_id FROM integration_link_requests")
+            self.assertEqual([row[0] for row in subjects], [MALLORY_DISCORD])
+            for table in ("integration_links", "arrival_reminders", "trip_requests", "account_device_push"):
+                count = connection.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE account_id = ?", (self.alice.account_id,),
+                ).fetchone()[0]
+                self.assertEqual(count, 0, table)
 
     def test_account_merge_drops_queued_events_and_relinking_does_not_resurrect_them(self) -> None:
         self.create_reminder(["discord"])

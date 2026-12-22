@@ -32,6 +32,7 @@ App 推播（遠端行程、App 提醒）沿用既有的 `FCM_SERVICE_ACCOUNT_JS
   3. 核准要求目前帳號**已連結同一個 Discord 身分**（否則 403 `discord_identity_mismatch`，頁面會引導先「連結 Discord」）。這可防止別人把自己的代碼轉傳給受害者、騙取受害者核准（consent phishing）。
 - **權限範圍（scopes）**：`favorites:read`、`devices:read`、`trips:write`、`reminders:write`。Bot 無法登入、登出、管理裝置、修改收藏或讀取位置。
 - **取消連結**：網頁帳戶頁「Discord Bot 連結」卡片、`DELETE /api/v1/account/integrations/links/{id}`，或 Bot 的 `/yabus unlink`（`POST /api/v1/integrations/discord/unlink`）。
+- **自行刪除帳號**：一併刪除該帳號的連結、裝置推播綁定、提醒、行程要求、事件佇列，以及目前 Discord 身分的連結申請，不必等 Bot 再次輪詢。已送至 Discord 的訊息無法收回。
 - **對外派送綁定連結**：提醒的 Discord 通道（`arrival_reminders.discord_link_id`）、遠端行程的狀態回報（`trip_requests.source_link_id`）與每個待送事件（`integration_events.link_id`）都綁定建立時的連結 ID。事件**入列時**與 **Bot 租用時**都會重新確認該連結仍有效：未撤銷、帳號仍存在且仍擁有同一個 Discord 身分、具備對應 scope（提醒 `reminders:write`、行程 `trips:write`）；不符者不入列，或在租用時標為失敗（`last_error=link_inactive`），不會交給 Bot。
 - **撤銷時**（網頁、`/yabus unlink`，或核准時取代另一個帳號的舊連結）在同一個交易內：該連結尚未送達的事件全部標為失敗（`last_error=link_revoked`，包含 Bot 已租用但未 ack 的，之後的失敗 ack 不會再重試；已經在送出的那一則無法收回）；提醒移除 Discord 通道，只有 Discord 的提醒改為停用並在 `last_delivery_error` 顯示 `discord: link_revoked`；行程在手機端照常進行，只是不再回報到 Discord。App 推播不受影響。帳號合併時被併掉的帳號連同其連結、提醒、行程一起刪除，殘留的事件在租用時被丟棄。
 - **重新連結不會復活舊項目**：重新連結會產生新的連結 ID，舊事件與已移除的 Discord 通道不會自動恢復；要讓提醒重新送到 Discord，需重新開啟（只有 Discord 的提醒在沒有有效連結時重新開啟會回 422 `discord_not_linked`）或重新設定 `channels`。同一帳號在連結仍有效時再次核准則沿用原連結，不影響既有設定。

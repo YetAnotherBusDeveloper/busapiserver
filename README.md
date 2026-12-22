@@ -975,7 +975,7 @@ https://bus.avianjay.sbs/api/v1/auth/apple-notifications
 
 ### 刪除帳號
 
-`DELETE /api/v1/auth/account` 會刪除目前登入的帳號與所有屬於它的資料（同步資料、意見回饋、裝置、AI 收藏授權等）。App 的帳號頁面與網頁版 `/account` 都有刪除按鈕。
+`DELETE /api/v1/auth/account` 會刪除目前登入的帳號與所有屬於它的資料（同步資料、意見回饋、裝置、AI 收藏授權、Discord Bot 連結與待送事件、到站提醒及遠端乘車要求等）。App 的帳號頁面與網頁版 `/account` 都有刪除按鈕。
 
 ### Redirect 白名單
 
