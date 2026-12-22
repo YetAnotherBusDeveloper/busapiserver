@@ -7,6 +7,7 @@ analytics shipping, a primary outage (guest mode) and automatic recovery.
 from __future__ import annotations
 
 import os
+import secrets
 import socket
 import sqlite3
 import tempfile
@@ -16,12 +17,14 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import uvicorn
 
 from app.auth_service import OAuthIdentity
 from app.db import DOWNLOAD_VERSION_TABLES, hash_tables, set_db_path_overrides
+from app.integrations.service_auth import hash_service_token
 from app.main import create_app
 from app.rate_limit import reset_rate_limit_state
 from cluster_test_utils import (
@@ -81,10 +84,12 @@ class ClusterEndToEndTests(unittest.TestCase):
         reset_rate_limit_state()
         self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         root = Path(self._tmp.name)
+        self.bot_token = secrets.token_urlsafe(24)
         self.primary_settings = make_settings(
             root / "primary",
             discord_oauth_client_id="client-id",
             discord_oauth_client_secret="client-secret",
+            discord_bot_service_token_hashes=(hash_service_token(self.bot_token),),
         )
         seed_static(self.primary_settings)
         self.user_token = seed_account(self.primary_settings.app_db_path, role="user")
@@ -187,6 +192,27 @@ class ClusterEndToEndTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(linked, 1)
 
+        # Bot credentials are public API headers, not cluster credentials.
+        # Only the primary knows the service token digest.
+        bot = {"X-YABus-Service-Token": self.bot_token}
+        acting = {**bot, "X-YABus-Discord-User": identity.provider_user_id}
+        link = self.r1.post(
+            "/api/v1/integrations/discord/link-requests", headers=bot,
+            json={"discord_user_id": identity.provider_user_id},
+        )
+        self.assertEqual(link.status_code, 200)
+        session = parse_qs(urlsplit(callback.headers["location"]).fragment)["token"][0]
+        approved = self.r2.post(
+            "/api/v1/account/integrations/link-requests/approve",
+            headers={"Authorization": f"Bearer {session}"}, json={"code": link.json()["code"]},
+        )
+        self.assertEqual(approved.status_code, 200)
+        for client in (self.p, self.r1, self.r2):
+            status = client.get("/api/v1/account/integrations/status", headers=acting)
+            self.assertEqual(status.status_code, 200)
+            self.assertEqual(status.json()["via"], "service")
+            self.assertEqual(client.get("/internal/v1/status", headers=acting).status_code, 404)
+
         # -- analytics from a replica reach the primary -----------------------
         self.assertEqual(self.r1.get("/api/v1/database/download/version").status_code, 200)
         _wait(
@@ -205,6 +231,7 @@ class ClusterEndToEndTests(unittest.TestCase):
         self.assertEqual(down.status_code, 503)
         self.assertEqual(down.json()["code"], "primary_unavailable")
         self.assertIn("retry-after", down.headers)
+        self.assertEqual(self.r1.get("/api/v1/integrations/discord/events", headers=bot).status_code, 503)
 
         started = time.monotonic()
         public = self.r1.get("/api/v1/database/main/version", headers=auth)

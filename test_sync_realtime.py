@@ -394,8 +394,9 @@ class RealtimeBackfillTests(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertFalse(service._eta_first_loads)
 
-    def test_cold_route_returns_eta_before_deferred_travel_time_write(self) -> None:
-        now = datetime.now().astimezone().isoformat()
+    @patch("app.sync_realtime.time.time", return_value=1_800_000_000)
+    def test_cold_route_returns_eta_before_deferred_travel_time_write(self, clock) -> None:
+        now = self._gps_time(clock.return_value)
         self.client.eta_payload_by_route["TXG307"] = [
             {
                 "SubRouteUID": "TXG307", "Direction": 0, "StopID": stopid,
@@ -497,7 +498,8 @@ class RealtimeBackfillTests(unittest.TestCase):
             ).fetchone()["sample_count"]
         self.assertEqual(count, 5)
 
-    def test_eta_first_failure_before_eta_is_retryable(self) -> None:
+    @patch("app.sync_realtime.time.time", return_value=1_800_000_000)
+    def test_eta_first_failure_before_eta_is_retryable(self, clock) -> None:
         service, _ = self._build_services()
         with patch.object(self.client, "fetch_estimated_time_of_arrival_batch",
                           side_effect=RuntimeError("upstream offline")):
@@ -506,7 +508,7 @@ class RealtimeBackfillTests(unittest.TestCase):
 
         self.client.eta_payload_by_route["TXG307"] = [{
             "SubRouteUID": "TXG307", "Direction": 0, "StopID": "STOP1",
-            "EstimateTime": 120, "UpdateTime": datetime.now().astimezone().isoformat(),
+            "EstimateTime": 120, "UpdateTime": self._gps_time(clock.return_value),
         }]
         retried = service.get_snapshot("TXG307", prefer_cached=True)
         self.assertEqual(retried["paths"][0]["stops"][0]["eta"], 120)

@@ -1365,9 +1365,10 @@ def revoke_all_tokens(settings: Settings, principal: AuthPrincipal) -> None:
 def delete_account(settings: Settings, principal: AuthPrincipal) -> None:
     """Delete the account and everything stored for it.
 
-    Every account table cascades from ``accounts``; Apple refresh tokens are
-    moved to the revocation queue first so Apple can still be told after the
-    rows are gone. Callers run ``process_apple_token_revocations`` afterwards,
+    Account-owned rows cascade from ``accounts``. Remove independent bot
+    records before losing the identity mapping. Apple refresh tokens move
+    to the revocation queue so Apple can still be told after the rows are
+    gone. Callers run ``process_apple_token_revocations`` afterwards,
     outside the request, because each revocation is a network call to Apple.
     """
     now = int(time.time())
@@ -1380,6 +1381,21 @@ def delete_account(settings: Settings, principal: AuthPrincipal) -> None:
             ).fetchone()
             if account_row is None:
                 raise AuthError("Authentication required.", status_code=401)
+            # Unlike an identity transfer, explicit account erasure must not
+            # leave message payloads or link codes waiting for a bot poll.
+            connection.execute(
+                "DELETE FROM integration_events WHERE account_id = ?", (principal.account_id,)
+            )
+            connection.execute(
+                """
+                DELETE FROM integration_link_requests
+                WHERE client_id = 'discord-bot' AND external_user_id IN (
+                    SELECT provider_user_id FROM account_oauth_identities
+                    WHERE account_id = ? AND provider = 'discord'
+                )
+                """,
+                (principal.account_id,),
+            )
             _delete_account_rows(connection, account_id=principal.account_id, now=now)
             connection.commit()
         except Exception:

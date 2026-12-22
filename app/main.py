@@ -29,12 +29,15 @@ from app.api.bike import router as bike_router
 from app.api.journeys import router as journeys_router
 from app.api.city_buses import router as city_buses_router
 from app.api.cluster import router as cluster_router
+from app.api.integrations import router as integrations_router
 from app.city_buses import CityBusesService
 from app.cluster.config import ClusterConfig
 from app.cluster.middleware import ClusterMiddleware
 from app.cluster.runtime import ClusterRuntime
 from app.config import SUPERVISED_ENV_VAR, get_settings
 from app.eta_observations import build_collector
+from app.integrations.common import install_error_handler
+from app.integrations.engine import IntegrationEngine
 from app.db import (
     export_download_db_if_stale,
     init_app_db,
@@ -54,8 +57,8 @@ from app.tdx_auth import TDXTokenManager
 from app.tdx_client import TDXClient
 
 LOGGER = get_logger("main")
-# DELETE is for account deletion from the web app. Credentials are not allowed
-# cross-origin, so the auth cookie cannot be used to forge it.
+# DELETE covers account deletion, unlinking, push and reminder removal.
+# Cross-origin requests cannot use the auth cookie.
 CORS_ALLOW_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
 # How often the scheduler thread surfaces to check for shutdown or a queued
 # manual sync. Short enough that stopping the server is not perceptibly delayed.
@@ -357,6 +360,21 @@ def _start_services(app: FastAPI, cleanup: contextlib.AsyncExitStack) -> Cluster
         eta_observations.start()
         cleanup.push_async_callback(asyncio.to_thread, eta_observations.close)
 
+    # Arrival reminders and remote trip-request expiry write app data, so only
+    # the app-data authority runs them (a replica copy would double-deliver).
+    integration_engine = (
+        IntegrationEngine(
+            settings,
+            batch_snapshot_provider=realtime_service.get_batch_snapshots,
+        )
+        if cluster.is_app_data_authority and settings.reminder_engine_enabled
+        else None
+    )
+    app.state.integration_engine = integration_engine
+    if integration_engine is not None:
+        integration_engine.start()
+        cleanup.push_async_callback(asyncio.to_thread, integration_engine.stop)
+
     if scheduler_thread is not None:
         scheduler_thread.start()
         cleanup.push_async_callback(asyncio.to_thread, scheduler_thread.join, timeout=5)
@@ -396,8 +414,7 @@ def configure_cors(app: FastAPI, origins: Sequence[str]) -> None:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(origins),
-        # Account sync writes use PUT and account deletion uses DELETE, so web
-        # preflights must advertise them.
+        # Account sync and account management require PUT and DELETE preflights.
         allow_methods=list(CORS_ALLOW_METHODS),
         allow_headers=["*"],
         expose_headers=["Retry-After"],
@@ -447,6 +464,7 @@ def create_app(
     # primary. CORS, logging and compression all wrap it, so forwarded
     # responses get this node's CORS headers and compression.
     app.add_middleware(ClusterMiddleware)
+    install_error_handler(app)
     configure_cors(app, settings.cors_origins)
 
     @app.middleware("http")
@@ -496,6 +514,7 @@ def create_app(
     app.include_router(feedback_router)
     app.include_router(legal_router)
     app.include_router(push_router)
+    app.include_router(integrations_router)
     app.include_router(router)
     app.include_router(city_buses_router)
     app.include_router(metro_router)

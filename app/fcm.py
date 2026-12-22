@@ -408,7 +408,7 @@ def _extract_fcm_error(response: requests.Response) -> tuple[str, str]:
     except ValueError:
         return "", f"HTTP {response.status_code}"
 
-    error = payload.get("error")
+    error = payload.get("error") if isinstance(payload, dict) else None
     if not isinstance(error, dict):
         return "", f"HTTP {response.status_code}"
 

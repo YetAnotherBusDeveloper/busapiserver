@@ -277,6 +277,19 @@
       window.location.href = buildStartUrl("discord");
     });
 
+    // /account#discord_link=CODE redirects here when signed out (the browser
+    // keeps the fragment across the 302). Keep the code for this tab so the
+    // account page can resume the Discord Bot approval after sign-in.
+    (function rememberDiscordLinkCode() {
+      const params = new URLSearchParams(window.location.hash.startsWith("#") ? window.location.hash.slice(1) : "");
+      const code = params.get("discord_link");
+      if (!code) {
+        return;
+      }
+      sessionStorage.setItem("yabus_pending_discord_link", code);
+      history.replaceState(null, "", window.location.pathname + window.location.search);
+    })();
+
     renderSessionNote();
   </script>
 </body>

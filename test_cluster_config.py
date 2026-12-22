@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -69,6 +70,12 @@ class RouteRegistryTests(unittest.TestCase):
             "/account", "/admin/user_manage", "/mcp", "/token", "/authorize", "/register", "/revoke",
             "/oauth/consent", "/oauth/login/discord", "/.well-known/oauth-authorization-server",
             "/.well-known/oauth-protected-resource/mcp",
+            # Discord bot integration (service clients + per-account APIs)
+            "/api/v1/integrations/discord/link-requests", "/api/v1/integrations/discord/events",
+            "/api/v1/integrations/discord/events/ack", "/api/v1/account/integrations/links/3",
+            "/api/v1/account/favorites", "/api/v1/account/devices/targets",
+            "/api/v1/account/devices/current/push", "/api/v1/account/trip-requests/tr_x/status",
+            "/api/v1/account/reminders/5",
         ):
             self.assertIs(routing.classify(path, "GET"), routing.Policy.PRIMARY, path)
 
@@ -293,15 +300,47 @@ class RoleWorkerTests(unittest.TestCase):
         ashutdown.assert_awaited_once()
 
     def test_primary_lifespan_runs_scheduler_and_owns_app_db(self) -> None:
-        settings = make_settings(self.root)
+        settings = make_settings(self.root, reminder_engine_enabled=True)
         app = create_app(settings, cluster_config=primary_config(self.root))
         with mock.patch("app.main._reconcile_database_versions"), TestClient(app) as client:
             self.assertIsNotNone(app.state.scheduler_thread)
             self.assertTrue(app.state.scheduler_thread.is_alive())
+            self.assertTrue(app.state.integration_engine._thread.is_alive())
             self.assertTrue(Path(settings.app_db_path).exists())
             self.assertFalse(hasattr(app.state, "auth_token_resolver"))
             self.assertEqual(Path(app.state.analytics_writer.db_path), Path(settings.app_db_path))
             self.assertEqual(client.get("/health/live").status_code, 200)
+        self.assertFalse(app.state.integration_engine._thread.is_alive())
+        self.assertFalse(app.state.scheduler_thread.is_alive())
+
+    def test_scheduler_start_failure_unwinds_started_workers_and_preserves_the_error(self) -> None:
+        settings = make_settings(self.root, reminder_engine_enabled=True)
+        app = create_app(settings, cluster_config=primary_config(self.root))
+        scheduler = mock.Mock()
+        scheduler.start.side_effect = RuntimeError("scheduler start failed")
+        with (
+            mock.patch("app.main.threading", wraps=threading) as threads,
+            mock.patch("app.main.setup_logging"),
+            mock.patch("app.main.shutdown_logging") as shutdown_logging,
+            mock.patch("app.main._embedded_tunnel_token", return_value=None),
+            mock.patch("app.main.AnalyticsWriter") as writer,
+            mock.patch("app.main.build_collector") as collector,
+            mock.patch("app.main.IntegrationEngine") as engine,
+            mock.patch("app.main.ClusterRuntime.shutdown") as shutdown,
+            mock.patch("app.main.ClusterRuntime.ashutdown") as ashutdown,
+        ):
+            threads.Thread.return_value = scheduler
+            with self.assertRaisesRegex(RuntimeError, "scheduler start failed"), TestClient(app):
+                self.fail("startup unexpectedly succeeded")
+        scheduler.join.assert_not_called()
+        engine.return_value.start.assert_called_once()
+        engine.return_value.stop.assert_called_once()
+        collector.return_value.close.assert_called_once()
+        writer.return_value.close.assert_called_once()
+        shutdown.assert_called_once()
+        ashutdown.assert_awaited_once()
+        shutdown_logging.assert_called_once()
+        self.assertFalse(app.state.cluster.lifespan_ready)
 
     def test_replica_lifespan_never_touches_app_db_or_runs_static_sync(self) -> None:
         settings = make_settings(self.root)
@@ -311,6 +350,7 @@ class RoleWorkerTests(unittest.TestCase):
             "app.main._reconcile_database_versions"
         ) as reconcile, TestClient(app) as client:
             self.assertIsNone(app.state.scheduler_thread)
+            self.assertIsNone(app.state.integration_engine)
             self.assertIsNotNone(app.state.auth_token_resolver)
             self.assertEqual(Path(app.state.analytics_writer.db_path), config.analytics_spool_path)
             ready = client.get("/health/ready")

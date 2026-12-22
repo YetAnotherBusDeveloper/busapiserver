@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
 
+from app.api.integrations import router as integrations_router
 from app.main import configure_cors, configure_response_compression
 
 
@@ -48,6 +49,32 @@ class CorsConfigTests(unittest.TestCase):
                     origin,
                 )
                 self.assertIn("PUT", response.headers["access-control-allow-methods"])
+
+    def test_account_delete_preflights_allow_only_configured_origins(self) -> None:
+        app = FastAPI()
+        app.include_router(integrations_router)
+        origin = "http://localhost:8080"
+        configure_cors(app, (origin,))
+        with TestClient(app) as client:
+            for path in (
+                "/api/v1/account/integrations/links/1",
+                "/api/v1/account/devices/current/push",
+                "/api/v1/account/reminders/rem_1",
+            ):
+                with self.subTest(path=path):
+                    headers = {
+                        "Origin": origin,
+                        "Access-Control-Request-Method": "DELETE",
+                        "Access-Control-Request-Headers": "authorization",
+                    }
+                    response = client.options(path, headers=headers)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn("DELETE", response.headers["access-control-allow-methods"])
+                    self.assertEqual(response.headers["access-control-allow-origin"], origin)
+                    headers["Origin"] = "http://localhost:64088"
+                    rejected = client.options(path, headers=headers)
+                    self.assertEqual(rejected.status_code, 400)
+                    self.assertNotIn("access-control-allow-origin", rejected.headers)
 
     def test_preflight_rejects_unconfigured_origin(self) -> None:
         app = FastAPI()

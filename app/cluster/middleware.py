@@ -4,8 +4,8 @@ Installed innermost (inside CORS, logging and compression) as a pure ASGI
 middleware. It reads the node's ``ClusterRuntime`` from ``app.state.cluster``;
 without one (unit tests building the app by hand) it is a no-op.
 
-On every node it strips the ``x-yabus-*`` internal headers from incoming
-requests, so a client can never smuggle them through.
+On every node it strips reserved ``x-yabus-*`` request headers except the
+two public bot headers, which the integration endpoints authenticate.
 
 Primary:  only unforwarded node-to-node calls can access the internal API.
           Authenticated user forwards get their original Host/scheme/peer
@@ -39,11 +39,16 @@ from app.cluster.internal import (
     primary_unavailable_body,
     token_matches,
 )
+from app.integrations.service_auth import DISCORD_USER_HEADER, SERVICE_TOKEN_HEADER
 from app.logging_utils import get_logger
 
 LOGGER = get_logger("cluster.middleware")
 
 AUTH_TOKEN_COOKIE_NAME = "yabus_auth_token"
+_PUBLIC_YABUS_REQUEST_HEADERS = frozenset({
+    SERVICE_TOKEN_HEADER.encode("ascii"),
+    DISCORD_USER_HEADER.encode("ascii"),
+})
 _HOST_PATTERN = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$|^\[[0-9A-Fa-f:.]+\](?::\d{1,5})?$")
 # ASGI has already percent-decoded the path. Refuse dot segments, controls,
 # backslashes and residual escapes that could become separators/dots on a
@@ -150,7 +155,7 @@ class ClusterMiddleware:
         clean_headers = []
         for key, value in raw_headers:
             name = key.lower()
-            if name.startswith(b"x-yabus-"):
+            if name.startswith(b"x-yabus-") and name not in _PUBLIC_YABUS_REQUEST_HEADERS:
                 if name == INTERNAL_TOKEN_HEADER.encode("ascii"):
                     presented_token = value.decode("latin-1")
                 elif name == FORWARDED_BY_HEADER.encode("ascii"):

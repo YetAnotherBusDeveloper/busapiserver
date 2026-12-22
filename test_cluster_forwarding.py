@@ -135,6 +135,7 @@ class ForwardingTests(unittest.TestCase):
                 "Content-Type": "application/json",
                 "X-Client": "app/1.0",
                 "x-yabus-internal-token": "spoofed",
+                "x-yabus-unknown": "not a public header",
                 "Host": "bus.example",
                 "X-Forwarded-Proto": "https",
             },
@@ -160,6 +161,7 @@ class ForwardingTests(unittest.TestCase):
         self.assertEqual(sent.headers["x-forwarded-host"], "bus.example")
         self.assertEqual(sent.headers["x-forwarded-proto"], "https")
         self.assertEqual(sent.headers.get_list("x-yabus-internal-token"), [INTERNAL_TOKEN])
+        self.assertNotIn("x-yabus-unknown", sent.headers)
         self.assertEqual(sent.headers["x-yabus-forwarded-by"], "r1")
         self.assertEqual(sent.headers["accept-encoding"], "identity")
         self.assertIn("cf-connecting-ip", sent.headers)

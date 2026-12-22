@@ -24,6 +24,11 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 - `/mcp` 支援 OAuth 2.1／PKCE，讓 ChatGPT、Claude 與 Gemini Connected Apps 讀取使用者已同步的收藏。
 - 網頁帳號頁可管理與撤銷 AI 授權。部署、平台接入與測試見 [MCP.md](MCP.md)。
 
+### Discord Bot 整合
+
+- 讓 [YABus Discord Bot](https://github.com/YetAnotherBusDeveloper/yabus-discord-bot) 以服務權杖＋使用者在網頁核准的連結，代表 Discord 使用者讀取雲端收藏、建立到站提醒，以及請使用者自己的手機開始乘車追蹤（手機上點通知確認）。
+- 到站提醒由 primary 的背景工作判斷，可送到 Discord、App 或兩者；帳戶頁可核准與取消 Bot 連結。設定、安全模型與 API 見 [DISCORD_BOT.md](DISCORD_BOT.md)。
+
 ### 多模式交通資料
 
 - 公車即時到站、車輛位置、路線站序、路線線型、班表與假日資訊
@@ -272,7 +277,7 @@ REPLICA_SYNC_INTERVAL=300
 
 - replica 轉送請求時保留 method、路徑、query、body、`Authorization`、Cookie 與其他標頭，並加上 `x-yabus-internal-token`、`x-yabus-forwarded-by`、`X-Forwarded-Host/Proto`（以及原本沒有時的 `CF-Connecting-IP`）。primary 用常數時間比對權杖，通過後還原原始 Host／scheme，並在回應加上 `x-yabus-served-by`。回應的狀態碼、`Set-Cookie`、`Location`（不跟隨 redirect）與其他標頭原樣傳回。
 - 轉送用的 HTTP client 不保存 cookie、不讀取系統 proxy 設定、不跟隨 redirect；body 上限 `PRIMARY_FORWARD_MAX_BODY_BYTES`。
-- 任何節點都會先移除外部請求帶的 `x-yabus-*` 標頭；replica 收到帶 `x-yabus-forwarded-by` 的請求一律回 `508 forwarding_loop_detected`。
+- 任何節點都會移除外部請求帶的 `x-yabus-*` 標頭，僅保留 Bot API 的 `X-YABus-Service-Token` 和 `X-YABus-Discord-User`。這兩個標頭由整合 API 驗證，不能用來存取內部 API。replica 收到帶 `x-yabus-forwarded-by` 的請求一律回 `508 forwarding_loop_detected`。
 - replica 在分類前拒絕 `.`、`..` 路徑段與不明確的編碼，轉送時只使用已驗證的路徑。`/internal/v1/*` 只接受帶正確內部權杖、且**不帶** `x-yabus-forwarded-by` 的節點請求。轉送的使用者請求即使被中間的 proxy 改寫，也沒有內部 API 權限。
 - MCP 限流依連線來源 IP 計算。replica 將 ASGI 的來源位址放在 `x-yabus-client-ip`，primary 只接受已驗證的 replica 所轉送的位址，不以使用者傳入的 IP 標頭分桶。若前方另有反向代理，請只信任實際的代理位址。
 
@@ -473,6 +478,16 @@ App 允許通知後會上傳 APNs 裝置 token 與環境。建立公告時開啟
 | `ACCOUNT_SYNC_MAX_FAVORITES` | 單一帳號最多可同步的收藏數量 | `25` |
 | `ACCOUNT_SYNC_MAX_GROUP_NAME_LENGTH` | 收藏群組名稱最大長度 | `120` |
 | `ACCOUNT_SYNC_MAX_JSON_DEPTH` | 同步 payload 允許的最大 JSON 巢狀深度 | `16` |
+
+### Discord Bot 整合（詳見 [DISCORD_BOT.md](DISCORD_BOT.md)）
+
+| 變數 | 說明 | 預設值 |
+| --- | --- | --- |
+| `DISCORD_BOT_SERVICE_TOKEN_SHA256` | Bot 服務權杖的 SHA-256 hex，逗號分隔（可輪替）；未設定時停用 Bot 端點 | *(空)* |
+| `INTEGRATION_LINK_TTL_SECONDS` | Bot 連結代碼有效秒數 | `600` |
+| `TRIP_REQUEST_TTL_SECONDS` | 遠端乘車追蹤要求的預設有效秒數 | `600` |
+| `REMINDER_ENGINE_ENABLED` | 在 primary 執行到站提醒背景工作 | `true` |
+| `REMINDER_ENGINE_INTERVAL_SECONDS` | 背景工作間隔秒數 | `30` |
 
 ### 意見回饋
 
@@ -960,7 +975,7 @@ https://bus.avianjay.sbs/api/v1/auth/apple-notifications
 
 ### 刪除帳號
 
-`DELETE /api/v1/auth/account` 會刪除目前登入的帳號與所有屬於它的資料（同步資料、意見回饋、裝置、AI 收藏授權等）。App 的帳號頁面與網頁版 `/account` 都有刪除按鈕。
+`DELETE /api/v1/auth/account` 會刪除目前登入的帳號與所有屬於它的資料（同步資料、意見回饋、裝置、AI 收藏授權、Discord Bot 連結與待送事件、到站提醒及遠端乘車要求等）。App 的帳號頁面與網頁版 `/account` 都有刪除按鈕。
 
 ### Redirect 白名單
 
@@ -989,7 +1004,7 @@ base64(snowflake).base64(timestamp).random_secret
 
 伺服器只保存 `sha256(token)`，不會保存原始 token。每個裝置只有一個有效 token；同一裝置重新登入會撤銷該裝置先前的 token。
 
-全域速率限制（涵蓋所有 API 端點，非個別端點各自計算）：
+一般 API 共用全域速率限制，非個別端點各自計算：
 
 ```text
 已登入：每帳號 ID 每 60 秒最多 60 次請求
@@ -998,7 +1013,10 @@ base64(snowflake).base64(timestamp).random_secret
 
 超過限制會回傳 `429`，並附上 `Retry-After` 標頭。
 
-唯一的例外是全公車地圖 `/api/v1/cities/{city}/buses`：地圖每 15 秒左右輪詢一次，
+[Discord Bot](DISCORD_BOT.md) 通過服務認證後，帳號操作與連結請求按 Discord 使用者計算；
+事件租用與 ACK 各有獨立服務額度（各 60 次／60 秒）。
+
+全公車地圖 `/api/v1/cities/{city}/buses` 每 15 秒左右輪詢一次，
 若計入全域額度會吃掉其他功能的配額，因此它有自己的 `city-buses` 額度
 （預設每 60 秒 30 次，`CITY_BUSES_RATE_LIMIT_REQUESTS` 可調），不佔用上面的 60 次。
 
