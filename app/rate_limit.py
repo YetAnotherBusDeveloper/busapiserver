@@ -69,7 +69,10 @@ def _authenticate_request(request: Request) -> AuthPrincipal | None:
     token = _extract_bearer_token(request)
     if token:
         settings = getattr(request.app.state, "settings", None) or get_settings()
-        principal = authenticate_token(settings, token)
+        # Replicas install a resolver that asks the primary (cached) instead of
+        # touching a local app.db; see app.cluster.runtime.
+        resolver = getattr(request.app.state, "auth_token_resolver", None) or authenticate_token
+        principal = resolver(settings, token)
     request.state.auth_principal = principal
     return principal
 

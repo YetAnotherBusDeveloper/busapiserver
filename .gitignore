@@ -13,3 +13,6 @@ logs/
 *.db.corrupt-*
 *.db-guard
 *.db-guard-journal
+
+# Multi-server cluster state (snapshot generations, analytics spool)
+/cluster/

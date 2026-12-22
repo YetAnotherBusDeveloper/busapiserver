@@ -28,6 +28,9 @@ SKIP_ANALYTICS_ENDPOINTS = frozenset(
 )
 SKIP_ANALYTICS_PREFIXES = (
     "/info",
+    # Probes and node-to-node traffic, not user requests.
+    "/health",
+    "/internal",
 )
 
 _APP_USER_AGENT_PATTERN = re.compile(
