@@ -57,7 +57,7 @@ from app.tdx_auth import TDXTokenManager
 from app.tdx_client import TDXClient
 
 LOGGER = get_logger("main")
-CORS_ALLOW_METHODS = ("GET", "POST", "PATCH", "PUT")
+CORS_ALLOW_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
 # How often the scheduler thread surfaces to check for shutdown or a queued
 # manual sync. Short enough that stopping the server is not perceptibly delayed.
 _SCHEDULER_TICK_SECONDS = 1.0
@@ -404,7 +404,7 @@ def configure_cors(app: FastAPI, origins: Sequence[str]) -> None:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(origins),
-        # Account sync writes use PUT, so web preflights must advertise it.
+        # Include account sync writes and link, push and reminder removal.
         allow_methods=list(CORS_ALLOW_METHODS),
         allow_headers=["*"],
         expose_headers=["Retry-After"],
