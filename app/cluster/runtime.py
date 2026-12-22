@@ -208,6 +208,7 @@ class ClusterRuntime:
             "state": "stale" if stale else payload.get("state", "unknown"),
             "connector_running": bool(connector.get("running")),
             "connector_restarts": connector.get("restarts"),
+            "connector_start_error": connector.get("last_start_error"),
             "last_exit": connector.get("last_exit"),
             "updated_at": _int_or_none(updated_at),
         }

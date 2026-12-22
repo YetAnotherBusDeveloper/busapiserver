@@ -33,6 +33,15 @@ FAKE_API = textwrap.dedent(
     import ctypes, os, sys, time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    # Only the disposable API process crashes. Don't let a Windows error
+    # dialog turn that crash into a hang or leave core files in the checkout.
+    if os.name == "nt":
+        kernel = ctypes.windll.kernel32
+        kernel.SetErrorMode(kernel.GetErrorMode() | 0x0002)  # SEM_NOGPFAULTERRORBOX
+    else:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
     port, mode_file = int(sys.argv[1]), sys.argv[2]
 
     class Handler(BaseHTTPRequestHandler):
@@ -49,11 +58,16 @@ FAKE_API = textwrap.dedent(
                 os._exit(3)
             if mode == "hang":
                 time.sleep(3600)
+            if mode == "close_listener":
+                self.server.shutdown()
+                return
             self.send_response(200 if mode == "ready" else 503)
             self.end_headers()
             self.wfile.write(b"{}")
 
-    ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        server.serve_forever(poll_interval=0.05)
+    time.sleep(3600)  # listener closed, but process still alive
     """
 )
 
@@ -76,12 +90,16 @@ class SupervisorProcessTests(unittest.TestCase):
         script.write_text(FAKE_API, encoding="utf-8")
         port = _free_port()
         self.status_file = root / "status.json"
+        child_env = {
+            key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "TEMP", "TMP")
+            if key in os.environ
+        }
         self.supervisor = Supervisor(
             api_command=[sys.executable, str(script), str(port), str(self.mode_file)],
             connector_command=[sys.executable, "-c", FAKE_CONNECTOR],
             ready_url=f"http://127.0.0.1:{port}/health/ready",
-            connector_env=dict(os.environ),
-            api_env=dict(os.environ),
+            connector_env=child_env,
+            api_env=child_env,
             interval=0.1,
             failure_threshold=2,
             recovery_threshold=2,
@@ -167,6 +185,64 @@ class SupervisorProcessTests(unittest.TestCase):
         self.set_mode("ready")
         self.step_until(lambda: sup.api.running and sup.connector.running)
         self.assertNotEqual(sup.api.pid, hung_pid)
+
+    def test_lost_listener_is_unexposed_killed_and_restarted(self) -> None:
+        sup = self.supervisor
+        self.set_mode("ready")
+        self.step_until(lambda: sup.connector.running)
+        first_pid = sup.api.pid
+        self.set_mode("close_listener")
+        self.step_until(lambda: sup.last_probe == "down")
+        self.assertTrue(sup.api.running)
+        self.assertEqual(sup.api.pid, first_pid)
+        # Windows may report later refusals as timeouts. Keep this regression
+        # on the "down" path, with a real live process but no listening socket.
+        sup.last_answer_at = time.monotonic() - 2 * sup.hang_timeout
+        with mock.patch("app.supervisor.probe", return_value="down"):
+            sup.step()
+        self.assertFalse(sup.api.running)
+        self.assertFalse(sup.connector.running)
+        self.set_mode("ready")
+        self.step_until(lambda: sup.api.running and sup.connector.running)
+        self.assertNotEqual(sup.api.pid, first_pid)
+        self.assertEqual(sup.api.restarts, 1)
+
+    def test_connector_launch_failure_retries_without_stopping_api(self) -> None:
+        sup = self.supervisor
+        command = sup.connector_command
+        sup.connector_command = [str(self.mode_file.parent / "missing-connector")]
+        self.set_mode("ready")
+        self.step_until(lambda: sup._connector_failures == 1)
+        api_pid = sup.api.pid
+        self.assertIsNotNone(api_pid)
+        self.assertFalse(sup.connector.running)
+        self.assertEqual(sup.status()["connector"]["last_start_error"], "FileNotFoundError")
+        self.assertNotIn("missing-connector", str(sup.status()))
+        self.assertEqual(sup._backoff(10_000), sup.restart_backoff_max)
+        self.assertGreater(sup._connector_restart_at, time.monotonic())
+        sup.step()
+        self.assertEqual(sup._connector_failures, 1)
+        self.step_until(lambda: sup._connector_failures == 2)
+        self.assertEqual(sup.api.pid, api_pid)
+        sup.connector_command = command
+        self.step_until(lambda: sup.connector.running)
+        self.assertEqual(sup.api.pid, api_pid)
+        self.assertEqual(sup.api.restarts, 0)
+        self.assertEqual(sup.connector.restarts, 2)
+        self.assertIsNone(sup.status()["connector"]["last_start_error"])
+
+    def test_responsive_503_is_not_a_dead_listener(self) -> None:
+        sup = self.supervisor
+        self.set_mode("ready")
+        self.step_until(lambda: sup.connector.running)
+        first_pid = sup.api.pid
+        self.set_mode("notready")
+        self.step_until(lambda: not sup.connector.running)
+        sup.last_answer_at = time.monotonic() - 2 * sup.hang_timeout
+        sup.step()
+        self.assertEqual(sup.last_probe, "not_ready")
+        self.assertEqual(sup.api.pid, first_pid)
+        self.assertEqual(sup.state, "degraded")
 
     def test_crashed_connector_is_restarted_with_backoff(self) -> None:
         sup = self.supervisor

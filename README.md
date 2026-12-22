@@ -314,6 +314,7 @@ REPLICA_SYNC_INTERVAL=300
 
 ### 健康檢查與 Cloudflare Tunnel watchdog
 
+- API 曾就緒後，若連線持續被拒或逾時達 `SUPERVISOR_HANG_TIMEOUT`，即使程序仍存活也會重啟；仍能回應 HTTP 503 時只撤下 connector。connector 執行檔無法啟動時會退避重試，不會連帶關閉健康的 API。`tunnel.connector_start_error` 只回報錯誤類型，成功後清除。
 - `GET /health/live`：程序存活。`GET /health/ready`：啟動完成且有可用的靜態資料（replica 必須已啟用 generation）時回 200，否則 503。primary 停機**不會**讓 replica 變成未就緒。兩者不受速率限制、不記錄分析，成功時也不寫應用程式的請求日誌。
 - 多節點建議改用獨立於 API 程序之外的 supervisor 啟動，而不是 `app/main.py` 內建的 pycloudflared：
 
