@@ -54,7 +54,9 @@ from app.tdx_auth import TDXTokenManager
 from app.tdx_client import TDXClient
 
 LOGGER = get_logger("main")
-CORS_ALLOW_METHODS = ("GET", "POST", "PATCH", "PUT")
+# DELETE is for account deletion from the web app. Credentials are not allowed
+# cross-origin, so the auth cookie cannot be used to forge it.
+CORS_ALLOW_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
 # How often the scheduler thread surfaces to check for shutdown or a queued
 # manual sync. Short enough that stopping the server is not perceptibly delayed.
 _SCHEDULER_TICK_SECONDS = 1.0
@@ -386,7 +388,8 @@ def configure_cors(app: FastAPI, origins: Sequence[str]) -> None:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(origins),
-        # Account sync writes use PUT, so web preflights must advertise it.
+        # Account sync writes use PUT and account deletion uses DELETE, so web
+        # preflights must advertise them.
         allow_methods=list(CORS_ALLOW_METHODS),
         allow_headers=["*"],
         expose_headers=["Retry-After"],
