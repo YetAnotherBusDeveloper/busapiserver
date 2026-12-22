@@ -61,9 +61,14 @@ _DROP_REQUEST_HEADERS = HOP_BY_HOP_HEADERS | {
 }
 # Response headers never passed back to the client. CORS and Date/Server are
 # re-added by this node's own middleware/server; duplicates break browsers.
+# Only drop cluster markers: X-YABUS-Sync-Revision is a public response header.
 _DROP_RESPONSE_HEADERS = HOP_BY_HOP_HEADERS | {
     "server",
     "date",
+    SERVED_BY_HEADER,
+    CLIENT_IP_HEADER,
+    FORWARDED_BY_HEADER,
+    INTERNAL_TOKEN_HEADER,
 }
 _UPSTREAM_UNAVAILABLE_STATUSES = frozenset({502, 503, 504})
 
@@ -316,7 +321,7 @@ class ClusterMiddleware:
                 (key, value)
                 for key, value in response.headers.raw
                 if key.lower().decode("latin-1") not in _DROP_RESPONSE_HEADERS
-                and not key.lower().startswith((b"access-control-", b"x-yabus-"))
+                and not key.lower().startswith(b"access-control-")
             ]
             await send(
                 {

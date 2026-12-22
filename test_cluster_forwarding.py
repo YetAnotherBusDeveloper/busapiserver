@@ -115,6 +115,8 @@ class ForwardingTests(unittest.TestCase):
                     ("set-cookie", "b=2; Path=/"),
                     ("location", "https://bus.example/account"),
                     ("x-custom", "kept"),
+                    ("X-YABUS-Sync-Revision", "7"),
+                    ("x-yabus-client-ip", "192.0.2.1"),
                     ("access-control-allow-origin", "*"),
                     ("x-yabus-served-by", "p1"),
                     ("content-type", "application/json"),
@@ -142,6 +144,8 @@ class ForwardingTests(unittest.TestCase):
         self.assertEqual(response.headers.get_list("set-cookie"), ["a=1; Path=/; HttpOnly", "b=2; Path=/"])
         self.assertEqual(response.headers["location"], "https://bus.example/account")
         self.assertEqual(response.headers["x-custom"], "kept")
+        self.assertEqual(response.headers["x-yabus-sync-revision"], "7")
+        self.assertNotIn("x-yabus-client-ip", response.headers)
         self.assertNotIn("access-control-allow-origin", response.headers)
         self.assertNotIn("x-yabus-served-by", response.headers)
 
