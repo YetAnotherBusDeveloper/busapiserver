@@ -176,6 +176,29 @@ class MonitorTests(unittest.TestCase):
         self.responses = [httpx.Response(508)]
         self.assertEqual(self.monitor.probe_once(), "misconfigured")
 
+    def test_failed_probes_do_not_wake_their_own_retry_loop(self) -> None:
+        self.responses = [
+            httpx.Response(503), httpx.ConnectTimeout("timeout"),
+            httpx.ConnectError("down"), httpx.Response(200, content=b"not JSON"),
+        ]
+        # Inspect the event at the wait boundary, without sleeping or racing
+        # a real thread. A set event would bypass the configured interval.
+        waits = []
+
+        def wait(*, timeout):
+            waits.append((timeout, self.monitor._wake.is_set()))
+            if len(waits) == 4:
+                self.monitor._stop.set()
+
+        with mock.patch.object(self.monitor._wake, "wait", side_effect=wait):
+            self.monitor._run()
+        self.assertEqual(len(waits), 4)
+        for interval, already_awake in waits:
+            self.assertFalse(already_awake)
+            self.assertGreater(interval, 0)
+        self.monitor.record_failure("forwarding_failed")
+        self.assertTrue(self.monitor._wake.is_set())
+
     def test_introspection_singleflight_and_cache(self) -> None:
         calls = []
 

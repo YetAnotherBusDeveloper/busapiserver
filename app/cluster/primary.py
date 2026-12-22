@@ -229,6 +229,11 @@ class PrimaryMonitor:
                 self._set_state(STATE_AVAILABLE)
 
     def record_failure(self, error: str) -> None:
+        """Confirm an external failure promptly, without probes waking themselves."""
+        self._record_failure(error)
+        self._wake.set()
+
+    def _record_failure(self, error: str) -> None:
         with self._lock:
             self._failures += 1
             self._successes = 0
@@ -238,8 +243,6 @@ class PrimaryMonitor:
                 self._failures >= self._config.primary_failure_threshold
             ):
                 self._set_state(STATE_UNAVAILABLE)
-        # Confirm quickly instead of waiting for the next scheduled probe.
-        self._wake.set()
 
     def record_misconfigured(self, error: str) -> None:
         with self._lock:
@@ -258,10 +261,10 @@ class PrimaryMonitor:
                 timeout=min(5.0, self._config.primary_request_timeout),
             )
         except httpx.TimeoutException:
-            self.record_failure("timeout")
+            self._record_failure("timeout")
             return self._state
         except httpx.HTTPError:
-            self.record_failure("connect_error")
+            self._record_failure("connect_error")
             return self._state
 
         if response.status_code in (401, 403, 404):
@@ -272,12 +275,12 @@ class PrimaryMonitor:
             self.record_misconfigured("forwarding_loop")
             return self._state
         if response.status_code != 200:
-            self.record_failure(f"http_{response.status_code}")
+            self._record_failure(f"http_{response.status_code}")
             return self._state
         try:
             payload = response.json()
         except ValueError:
-            self.record_failure("invalid_response")
+            self._record_failure("invalid_response")
             return self._state
         if not isinstance(payload, dict) or payload.get("role") != "primary":
             # A replica (or anything else) behind PRIMARY_SERVER_URL.
