@@ -92,6 +92,7 @@ class SpoolTests(unittest.TestCase):
                 method="GET", endpoint="/test", path="/tracked", status_code=200, user_agent=None,
             ))
         self.assertEqual(app.state.analytics_writer.dropped, 0)
+        self.assertEqual(resolve_db_path(settings.db_path), settings.db_path)
         with closing(sqlite3.connect(config.analytics_spool_path)) as db:
             self.assertEqual(db.execute(
                 "SELECT count(*) FROM request_analytics WHERE path='/tracked'"

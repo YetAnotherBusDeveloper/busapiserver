@@ -134,6 +134,8 @@ class ClusterRuntime:
                     worker.stop()
                 except Exception:  # pragma: no cover - best effort
                     LOGGER.exception("cluster worker stop failed")
+        if self.store is not None:
+            self.store.clear_overrides()
         if self.primary_client is not None:
             self.primary_client.close()
 

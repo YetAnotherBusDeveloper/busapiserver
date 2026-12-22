@@ -137,6 +137,12 @@ class GenerationStore:
         self._applied_keys = list(files)
         reset_route_alias_cache()
 
+    def clear_overrides(self) -> None:
+        if self._applied_keys:
+            update_db_path_overrides(remove=self._applied_keys)
+            self._applied_keys.clear()
+            reset_route_alias_cache()
+
     def download_path(self, city: str | None = None) -> Path | None:
         """Serve only published downloads, never main, stale or node-local DBs."""
         generation = self.active
@@ -173,6 +179,8 @@ class GenerationStore:
             self.run_pending_delta(time.time())
             self.apply_overrides(generation)
             self.activated_at = time.time()
+        else:
+            self.clear_overrides()
         return generation
 
     def activate(self, generation: str) -> None:
