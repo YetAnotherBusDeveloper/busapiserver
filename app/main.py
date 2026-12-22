@@ -258,11 +258,28 @@ def _record_request_analytics_safe(request: Request, path: str, status_code: int
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Register cleanup as each resource starts. In particular a failure before
+    # yield must stop the engine, but must not join an unstarted scheduler.
+    async with contextlib.AsyncExitStack() as cleanup:
+        cluster = _start_services(app, cleanup)
+        async with app.state.mcp_lifespan():
+            cluster.lifespan_ready = True
+            try:
+                yield
+            finally:
+                cluster.lifespan_ready = False
+
+
+def _start_services(app: FastAPI, cleanup: contextlib.AsyncExitStack) -> ClusterRuntime:
     settings = app.state.settings
     log_dir = setup_logging(settings.project_dir)
+    cleanup.callback(shutdown_logging)
     cluster = ClusterRuntime(
         settings, app.state.cluster_config, **(app.state.cluster_options or {})
     )
+    # Cluster startup itself can start multiple workers before one fails.
+    cleanup.push_async_callback(cluster.ashutdown)
+    cleanup.push_async_callback(asyncio.to_thread, cluster.shutdown)
     if cluster.is_app_data_authority:
         init_db(settings.db_path)
         init_app_db(settings.app_db_path)
@@ -282,13 +299,17 @@ async def lifespan(app: FastAPI):
     # once startup completes -- see _reconcile_database_versions.
 
     token_manager = TDXTokenManager(settings)
+    cleanup.callback(token_manager.close)
     tdx_client = TDXClient(settings, token_manager)
+    cleanup.callback(tdx_client.close)
     ntpc_opendata_client = NtpcOpenDataClient(request_timeout=settings.tdx_request_timeout)
+    cleanup.callback(ntpc_opendata_client.close)
     taichung_ebus_client = TaichungEbusClient(
         base_url=settings.taichung_ebus_base_url,
         request_timeout=settings.taichung_ebus_timeout,
         cache_ttl_seconds=settings.taichung_ebus_cache_ttl,
     )
+    cleanup.callback(taichung_ebus_client.close)
     route_buses_service = RouteBusesService(settings, tdx_client)
     city_buses_service = CityBusesService(settings, tdx_client)
     eta_observations = build_collector(settings)
@@ -332,9 +353,11 @@ async def lifespan(app: FastAPI):
     analytics_writer = AnalyticsWriter(cluster.analytics_db_path)
     app.state.analytics_writer = analytics_writer
     analytics_writer.start()
+    cleanup.push_async_callback(asyncio.to_thread, analytics_writer.close)
     app.state.eta_observations = eta_observations
     if eta_observations is not None:
         eta_observations.start()
+        cleanup.push_async_callback(asyncio.to_thread, eta_observations.close)
     # Arrival reminders and remote trip-request expiry write app data, so only
     # the app-data authority runs them (a replica copy would double-deliver).
     integration_engine = (
@@ -348,6 +371,7 @@ async def lifespan(app: FastAPI):
     app.state.integration_engine = integration_engine
     if integration_engine is not None:
         integration_engine.start()
+        cleanup.push_async_callback(asyncio.to_thread, integration_engine.stop)
 
     # Nothing in the app depends on the tunnel being up, so let it connect in the
     # background instead of holding startup open for it.
@@ -356,45 +380,30 @@ async def lifespan(app: FastAPI):
         LOGGER.info("running under app.supervisor; embedded Cloudflare tunnel disabled")
     if tunnel_token:
         app.state.tunnel_task = asyncio.create_task(_start_tunnel(app, tunnel_token))
+        cleanup.push_async_callback(_stop_tunnel, app)
 
     if scheduler_thread is not None:
         scheduler_thread.start()
+        cleanup.push_async_callback(asyncio.to_thread, scheduler_thread.join, timeout=5)
+    cleanup.callback(scheduler_stop_event.set)
+    return cluster
 
-    try:
-        async with app.state.mcp_lifespan():
-            cluster.lifespan_ready = True
-            yield
-    finally:
-        cluster.lifespan_ready = False
-        scheduler_stop_event.set()
-        if integration_engine is not None:
-            await asyncio.to_thread(integration_engine.stop)
-        await asyncio.to_thread(analytics_writer.close)
-        if eta_observations is not None:
-            await asyncio.to_thread(eta_observations.close)
-        if scheduler_thread is not None:
-            scheduler_thread.join(timeout=5)
-        await asyncio.to_thread(cluster.shutdown)
-        await cluster.ashutdown()
-        ntpc_opendata_client.close()
-        taichung_ebus_client.close()
-        tdx_client.close()
-        token_manager.close()
-        # Settle the start task first: a tunnel that finished connecting during
-        # shutdown has published itself to app.state by the time this returns.
-        tunnel_task = app.state.tunnel_task
-        if tunnel_task is not None and not tunnel_task.done():
-            tunnel_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await tunnel_task
-        tunnel = app.state.tunnel
-        if tunnel is not None:
-            try:
-                await asyncio.to_thread(tunnel.stop)
-                LOGGER.info("Cloudflare tunnel stopped")
-            except Exception as exc:
-                LOGGER.exception("Failed to stop Cloudflare tunnel: %s", exc)
-        shutdown_logging()
+
+async def _stop_tunnel(app: FastAPI) -> None:
+    # Settle the start task first: a tunnel that finished connecting during
+    # shutdown has published itself to app.state by the time this returns.
+    tunnel_task = app.state.tunnel_task
+    if tunnel_task is not None and not tunnel_task.done():
+        tunnel_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await tunnel_task
+    tunnel = app.state.tunnel
+    if tunnel is not None:
+        try:
+            await asyncio.to_thread(tunnel.stop)
+            LOGGER.info("Cloudflare tunnel stopped")
+        except Exception as exc:
+            LOGGER.exception("Failed to stop Cloudflare tunnel: %s", exc)
 
 
 def configure_cors(app: FastAPI, origins: Sequence[str]) -> None:
