@@ -19,7 +19,12 @@ from app.cluster.primary import PrimaryClient, PrimaryMonitor, TokenIntrospector
 from app.cluster.runtime import ClusterRuntime
 from app.db import set_db_path_overrides
 from app.main import create_app
-from cluster_test_utils import INTERNAL_TOKEN, make_settings, primary_config, replica_config
+from cluster_test_utils import (
+    INTERNAL_TOKEN,
+    make_settings,
+    primary_config,
+    replica_config,
+)
 
 
 def _iter_paths(routes, prefix=""):

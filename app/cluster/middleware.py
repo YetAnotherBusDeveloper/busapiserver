@@ -18,8 +18,8 @@ Replica:  requests whose route is primary-authoritative (``routing.Policy.PRIMAR
 
 from __future__ import annotations
 
-from ipaddress import ip_address
 import re
+from ipaddress import ip_address
 from urllib.parse import quote
 
 import httpx
@@ -48,7 +48,9 @@ _HOST_PATTERN = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$|^\[[0-9A-Fa-f:.]+\](?
 # ASGI has already percent-decoded the path. Refuse dot segments, controls,
 # backslashes and residual escapes that could become separators/dots on a
 # second decoding pass. The query string never participates in routing.
-_AMBIGUOUS_PATH = re.compile(r"(?:^|/)\.{1,2}(?:/|$)|[\\\x00-\x1f\x7f]|%(?:25|2e|2f|5c)", re.I)
+_AMBIGUOUS_PATH = re.compile(
+    r"(?:^|/)\.{1,2}(?:/|$)|[\\\x00-\x1f\x7f]|%(?:25|2e|2f|5c)", re.IGNORECASE
+)
 
 # Request headers never passed to the primary (besides hop-by-hop ones).
 _DROP_REQUEST_HEADERS = HOP_BY_HOP_HEADERS | {
@@ -451,4 +453,3 @@ def _restore_forwarded_origin(scope, forwarded_ip: str | None = None) -> None:
         ] + [(b"host", forwarded_host.encode("latin-1"))]
     if forwarded_proto in ("http", "https"):
         scope["scheme"] = forwarded_proto
-

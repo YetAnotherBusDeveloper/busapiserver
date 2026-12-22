@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import hashlib
-from http.cookiejar import CookieJar
 import random
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from dataclasses import dataclass
+from http.cookiejar import CookieJar
+from typing import Any
 
 import httpx
 

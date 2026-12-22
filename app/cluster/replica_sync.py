@@ -30,17 +30,18 @@ so restart can finish an interrupted handoff exactly once, even offline.
 
 from __future__ import annotations
 
-from contextlib import closing
 import hashlib
 import os
-from pathlib import Path
 import random
 import shutil
 import sqlite3
 import threading
 import time
 import uuid
-from typing import Any, Callable
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -52,7 +53,7 @@ from app.cluster.snapshots import (
     manifest_etag,
     read_generation_manifest,
     read_json,
-    validate_manifest as validate_snapshot_manifest,
+    validate_snapshot_manifest,
 )
 from app.db import init_db, update_db_path_overrides
 from app.logging_utils import get_logger

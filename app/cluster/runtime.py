@@ -42,7 +42,11 @@ class ClusterRuntime:
 
         if config.is_replica:
             from app.cluster.analytics import AnalyticsShipper
-            from app.cluster.primary import PrimaryClient, PrimaryMonitor, TokenIntrospector
+            from app.cluster.primary import (
+                PrimaryClient,
+                PrimaryMonitor,
+                TokenIntrospector,
+            )
             from app.cluster.replica_sync import GenerationStore, ReplicaSynchronizer
 
             self.primary_client = PrimaryClient(

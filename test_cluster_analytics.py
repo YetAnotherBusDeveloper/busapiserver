@@ -1,14 +1,14 @@
 """Replica-local analytics must stay separate from replicated databases."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from pathlib import Path
 import sqlite3
 import tempfile
 import threading
 import unittest
-from unittest import mock
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+from unittest import mock
 
 from fastapi.testclient import TestClient
 
@@ -17,7 +17,12 @@ from app.cluster.snapshots import SnapshotPublisher
 from app.db import resolve_db_path, set_db_path_overrides
 from app.main import create_app
 from app.request_analytics import record_request_analytics_batch
-from cluster_test_utils import make_settings, publisher_transport, replica_config, seed_static
+from cluster_test_utils import (
+    make_settings,
+    publisher_transport,
+    replica_config,
+    seed_static,
+)
 
 
 class SpoolTests(unittest.TestCase):
@@ -46,7 +51,7 @@ class SpoolTests(unittest.TestCase):
     def test_concurrent_caps_drop_only_the_excess(self) -> None:
         shippers = [analytics.AnalyticsShipper(self.config, None, self.spool) for _ in range(2)]
         record_request_analytics_batch(self.spool, [
-            dict(method="GET", path=f"/{i}", endpoint="/test", status_code=200, user_agent=None)
+            {"method": "GET", "path": f"/{i}", "endpoint": "/test", "status_code": 200, "user_agent": None}
             for i in range(8)
         ])
         connect = analytics._connect

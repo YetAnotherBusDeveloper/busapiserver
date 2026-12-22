@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-from contextlib import closing
-from dataclasses import replace
 import hashlib
 import json
 import shutil
-
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -24,7 +23,12 @@ from app.cluster.replica_sync import (
     SyncError,
     validate_manifest,
 )
-from app.cluster.snapshots import SnapshotError, SnapshotPublisher, backup_database, read_published_versions
+from app.cluster.snapshots import (
+    SnapshotError,
+    SnapshotPublisher,
+    backup_database,
+    read_published_versions,
+)
 from app.db import (
     APP_SCHEMA_SQL,
     APP_TABLES,

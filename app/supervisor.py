@@ -35,16 +35,16 @@ import argparse
 import json
 import logging
 import os
-from pathlib import Path
 import shlex
 import signal
 import subprocess
 import sys
 import threading
 import time
-from typing import Any
 import urllib.error
 import urllib.request
+from pathlib import Path
+from typing import Any
 
 LOGGER = logging.getLogger("yabus.supervisor")
 

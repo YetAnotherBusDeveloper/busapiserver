@@ -32,14 +32,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
 import threading
 import time
 import uuid
-from typing import Any, Callable
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 from app.db import (
     CITY_SCHEMA_SQL,
@@ -131,7 +132,7 @@ def read_json(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def validate_manifest(payload: Any) -> dict[str, Any]:
+def validate_snapshot_manifest(payload: Any) -> dict[str, Any]:
     """One wire and disk contract for publisher, replica and restart fallback."""
     if not isinstance(payload, dict):
         raise SnapshotError("invalid_manifest", "manifest is not an object")
@@ -182,7 +183,7 @@ def read_generation_manifest(root: Path, generation: str | None) -> dict[str, An
     if not isinstance(generation, str) or not GENERATION_PATTERN.fullmatch(generation):
         return None
     try:
-        manifest = validate_manifest(read_json(root / generation / "manifest.json"))
+        manifest = validate_snapshot_manifest(read_json(root / generation / "manifest.json"))
     except SnapshotError:
         return None
     return manifest if manifest["generation"] == generation else None
@@ -471,7 +472,7 @@ class SnapshotPublisher:
                 "primary_node_id": self._node_id,
                 "files": files,
             }
-            validate_manifest(manifest)
+            validate_snapshot_manifest(manifest)
             atomic_write_json(build_dir / "manifest.json", manifest)
             final_dir = self._dir / generation
             if final_dir.exists():

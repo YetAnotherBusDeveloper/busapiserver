@@ -12,12 +12,12 @@ accumulate locally (bounded; the oldest are dropped and counted beyond
 
 from __future__ import annotations
 
-from contextlib import closing
-from pathlib import Path
 import sqlite3
 import threading
 import time
 import uuid
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import httpx

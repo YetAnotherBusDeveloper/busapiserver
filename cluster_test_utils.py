@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import closing
-
 import dataclasses
 import hashlib
-from pathlib import Path
 import sqlite3
 import time
+from contextlib import closing
+from pathlib import Path
 
 import httpx
 
@@ -16,8 +15,8 @@ from app.cluster.config import ClusterConfig
 from app.cluster.snapshots import manifest_etag
 from app.config import get_settings
 from app.db import (
-    get_connection,
     export_download_db,
+    get_connection,
     init_app_db,
     init_city_db,
     init_db,
