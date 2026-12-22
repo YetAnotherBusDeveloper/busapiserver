@@ -52,7 +52,9 @@ App 推播（遠端行程、App 提醒）沿用既有的 `FCM_SERVICE_ACCOUNT_JS
 | `POST /api/v1/integrations/discord/link-requests` | `{discord_user_id, discord_name?}` → `{code, url, expires_at, scopes}` |
 | `POST /api/v1/integrations/discord/unlink` | `{discord_user_id}` → `{ok, revoked}` |
 | `GET /api/v1/integrations/discord/events?wait=0..20&limit=1..100` | 租用待送事件（lease 60 秒）→ `{events:[{id, kind, discord_user_id, payload, created_at, expires_at, attempt}], lease_seconds}` |
-| `POST /api/v1/integrations/discord/events/ack` | `{delivered:[id], failed:[{id, error, permanent}]}`；非永久失敗以 15 秒 × 次數退避重試，最多 5 次 |
+| `POST /api/v1/integrations/discord/events/ack` | `{delivered:[id], failed:[{id, attempt, error, permanent}]}`；非永久失敗以 15 秒 × 次數退避重試，最多租用 5 次 |
+
+失敗 ACK 應逐筆帶回租用時收到的 `attempt`（從 1 起）。已逾時、已處理或不屬於目前租次的失敗 ACK 會被忽略，不會縮短下一次租期或取消新的派送。為相容舊 Bot，省略 `attempt` 視為第 1 次；重試若仍未帶回租次，必須等租期結束才會再派送。第 5 次租期結束仍未確認時，下次輪詢會標記 `ack_timeout`。成功 ACK 維持只傳事件 ID，已撤銷或失敗的事件不會改寫成成功。
 
 事件種類：
 

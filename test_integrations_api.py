@@ -31,7 +31,7 @@ from app.integrations import push as push_module
 from app.integrations.common import install_error_handler
 from app.integrations.devices import FOREGROUND_TRIP_TTL_SECONDS, register_device_push
 from app.integrations.engine import IntegrationEngine
-from app.integrations.events import ack_events, lease_events
+from app.integrations.events import LEASE_SECONDS, MAX_ATTEMPTS, ack_events, lease_events
 from app.integrations.reminders import TAIPEI, estimate_for_stop, evaluate_reminders
 from app.integrations.service_auth import hash_service_token
 from app.integrations.transit import app_route_key, app_route_path, app_stop_id
@@ -1083,7 +1083,7 @@ class ReminderTests(IntegrationApiTestBase):
 
 
 class EventOutboxTests(IntegrationApiTestBase):
-    def test_lease_ack_retry_and_service_isolation(self) -> None:
+    def queue_trip_status(self) -> None:
         self.link_alice()
         self.register_alice_push()
         self.client.post(
@@ -1099,6 +1099,8 @@ class EventOutboxTests(IntegrationApiTestBase):
         )
         self.client.get("/api/v1/account/trip-requests/pending", headers=self.device(self.alice))
 
+    def test_lease_ack_retry_and_service_isolation(self) -> None:
+        self.queue_trip_status()
         self.assertEqual(self.client.get("/api/v1/integrations/discord/events").status_code, 401)
         first = self.client.get("/api/v1/integrations/discord/events", headers=self.bot()).json()["events"]
         self.assertEqual(len(first), 1)
@@ -1124,6 +1126,55 @@ class EventOutboxTests(IntegrationApiTestBase):
             connection.execute("UPDATE integration_events SET lease_until = 0")
             connection.commit()
         self.assertEqual(self.client.get("/api/v1/integrations/discord/events", headers=self.bot()).json()["events"], [])
+
+    def test_delayed_failed_ack_cannot_shorten_or_cancel_a_newer_lease(self) -> None:
+        self.queue_trip_status()
+        path = "/api/v1/integrations/discord/events"
+        now = int(time.time())
+
+        def fail(**fields):
+            response = self.client.post(
+                f"{path}/ack", headers=self.bot(),
+                json={"failed": [{"id": first["id"], "error": "timeout", **fields}]},
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        ignored = {"ok": True, "delivered": 0, "failed": 0, "retrying": 0}
+        with patch("app.integrations.events.now_seconds", return_value=now) as clock:
+            [first] = self.client.get(path, headers=self.bot()).json()["events"]
+            clock.return_value = now + LEASE_SECONDS + 1
+            self.assertEqual(fail(attempt=first["attempt"]), ignored)  # expired, not yet re-leased
+            [second] = self.client.get(path, headers=self.bot()).json()["events"]
+            self.assertEqual(second["attempt"], 2)
+            self.assertEqual(fail(), ignored)  # old poller without an attempt
+            self.assertEqual(fail(attempt=first["attempt"]), ignored)
+            self.assertEqual(fail(attempt=first["attempt"], permanent=True), ignored)
+            with get_connection(self.settings.app_db_path) as connection:
+                row = connection.execute("SELECT * FROM integration_events WHERE id = ?", (first["id"],)).fetchone()
+            self.assertEqual(row["lease_until"], clock.return_value + LEASE_SECONDS)
+            self.assertIsNone(row["last_error"])
+            self.assertIsNone(row["failed_at"])
+            self.assertEqual(fail(attempt=second["attempt"])["retrying"], 1)
+            self.assertEqual(fail(attempt=second["attempt"], permanent=True), ignored)  # duplicate
+            clock.return_value += 31
+            [third] = self.client.get(path, headers=self.bot()).json()["events"]
+            self.assertEqual(fail(attempt=third["attempt"], permanent=True)["failed"], 1)
+            late = self.client.post(f"{path}/ack", headers=self.bot(), json={"delivered": [first["id"]]})
+            self.assertEqual(late.json(), ignored)
+
+    def test_lost_acks_do_not_bypass_the_attempt_limit(self) -> None:
+        self.queue_trip_status()
+        with patch("app.integrations.events.now_seconds", return_value=int(time.time())) as clock:
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                [event] = lease_events(self.settings, client_id="discord-bot")
+                self.assertEqual(event["attempt"], attempt)
+                clock.return_value += LEASE_SECONDS + 1
+            self.assertEqual(lease_events(self.settings, client_id="discord-bot"), [])
+        with get_connection(self.settings.app_db_path) as connection:
+            row = connection.execute("SELECT * FROM integration_events WHERE id = ?", (event["id"],)).fetchone()
+        self.assertIsNotNone(row["failed_at"])
+        self.assertIsNone(row["lease_until"])
 
 
 class RevocationTests(IntegrationApiTestBase):

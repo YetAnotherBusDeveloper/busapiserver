@@ -1,8 +1,9 @@
 """Outbox of events a service client delivers (the Discord bot DMs users).
 
 The bot long-polls :func:`lease_events`; every returned event is leased for
-``LEASE_SECONDS`` and comes back if it is neither acked nor failed by then, so
-delivery is at-least-once and survives a bot restart. Events carry an expiry:
+``LEASE_SECONDS`` and comes back if it is neither acked nor failed by then,
+up to ``MAX_ATTEMPTS``. A failure is specific to a lease attempt, whereas a
+successful delivery completes the event. Events carry an expiry:
 an arrival reminder that could not be delivered within minutes is worthless
 and is dropped rather than delivered late.
 
@@ -115,10 +116,10 @@ def notify_new_events() -> None:
 
 
 def _lease(settings: Settings, *, client_id: str, limit: int) -> list[dict[str, Any]]:
-    now = now_seconds()
     with get_connection(settings.app_db_path) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
+            now = now_seconds()
             # Housekeeping: undeliverable or finished rows older than a day go.
             connection.execute(
                 """
@@ -148,10 +149,13 @@ def _lease(settings: Settings, *, client_id: str, limit: int) -> list[dict[str, 
                     break
                 for row in batch:
                     after_id = int(row["id"])
-                    if _still_authorized(connection, row):
-                        rows.append(row)
-                    else:
+                    if not _still_authorized(connection, row):
                         dropped.append(after_id)
+                    elif int(row["attempts"]) >= MAX_ATTEMPTS:
+                        # A lost or ambiguous ACK must not cause unbounded redelivery.
+                        _record_permanent_failure(connection, row, "ack_timeout", now)
+                    else:
+                        rows.append(row)
             if dropped:
                 connection.execute(
                     f"""
@@ -167,7 +171,7 @@ def _lease(settings: Settings, *, client_id: str, limit: int) -> list[dict[str, 
                 connection.execute(
                     f"""
                     UPDATE integration_events
-                    SET lease_until = ?, attempts = attempts + 1
+                    SET lease_until = ?, attempts = attempts + 1, last_error = NULL
                     WHERE id IN ({placeholders})
                     """,
                     (now + LEASE_SECONDS, *ids),
@@ -215,16 +219,17 @@ def ack_events(
     delivered: list[int],
     failed: list[dict[str, Any]],
 ) -> dict[str, int]:
-    now = now_seconds()
     counts = {"delivered": 0, "failed": 0, "retrying": 0}
     with get_connection(settings.app_db_path) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
+            now = now_seconds()
             for event_id in delivered:
                 cursor = connection.execute(
                     """
                     UPDATE integration_events SET delivered_at = ?, lease_until = NULL
-                    WHERE id = ? AND client_id = ? AND delivered_at IS NULL
+                    WHERE id = ? AND client_id = ? AND attempts > 0
+                      AND delivered_at IS NULL AND failed_at IS NULL
                     """,
                     (now, int(event_id), client_id),
                 )
@@ -232,24 +237,21 @@ def ack_events(
             for item in failed:
                 event_id = int(item["id"])
                 error = f"{item.get('error') or 'delivery failed'}"[:300]
+                # A retry delay also uses lease_until. A non-null last_error
+                # means this lease already had a failure ACK; the next lease
+                # clears it and increments attempts in the same transaction.
                 row = connection.execute(
-                    "SELECT * FROM integration_events WHERE id = ? AND client_id = ?",
-                    (event_id, client_id),
+                    """
+                    SELECT * FROM integration_events
+                    WHERE id = ? AND client_id = ? AND lease_until >= ?
+                      AND delivered_at IS NULL AND failed_at IS NULL AND last_error IS NULL
+                    """,
+                    (event_id, client_id, now),
                 ).fetchone()
-                if row is None or row["delivered_at"] is not None or row["failed_at"] is not None:
-                    # Already finished, e.g. dropped by a revocation while the
-                    # bot was delivering it: keep that outcome.
+                if row is None or item.get("attempt", 1) != row["attempts"]:
                     continue
                 permanent = bool(item.get("permanent")) or int(row["attempts"]) >= MAX_ATTEMPTS
                 if permanent:
-                    connection.execute(
-                        """
-                        UPDATE integration_events
-                        SET failed_at = ?, last_error = ?, lease_until = NULL
-                        WHERE id = ?
-                        """,
-                        (now, error, event_id),
-                    )
                     counts["failed"] += 1
                     _record_permanent_failure(connection, row, error, now)
                 else:
@@ -270,6 +272,10 @@ def _record_permanent_failure(
 ) -> None:
     """Keep the user-visible state honest: a reminder whose Discord delivery
     failed says so in /reminders and in the app."""
+    connection.execute(
+        "UPDATE integration_events SET failed_at = ?, last_error = ?, lease_until = NULL WHERE id = ?",
+        (now, error, row["id"]),
+    )
     payload = loads_object(row["payload_json"])
     if row["kind"] == "arrival_reminder" and payload.get("reminder_id"):
         connection.execute(

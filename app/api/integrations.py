@@ -71,6 +71,8 @@ class UnlinkBody(_Strict):
 
 class FailedEvent(_Strict):
     id: int
+    # An old client omitting this field can only identify the first lease.
+    attempt: int = Field(default=1, ge=1, strict=True)
     error: str = Field(default="", max_length=300)
     permanent: bool = False
 
