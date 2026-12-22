@@ -42,6 +42,11 @@ FAKE_API = textwrap.dedent(
         def do_GET(self):
             mode = open(mode_file).read().strip()
             if mode == "segv":
+                if os.name == "nt":
+                    # Don't let Windows Error Reporting hold this fake child
+                    # open past the hang deadline. Keep the real crash code.
+                    kernel = ctypes.windll.kernel32
+                    kernel.SetErrorMode(kernel.GetErrorMode() | 0x0002)  # SEM_NOGPFAULTERRORBOX
                 # A real SIGSEGV / access violation (a direct read, not a ctypes
                 # foreign call, which Windows would turn into an OSError).
                 ctypes.c_int.from_address(16).value
