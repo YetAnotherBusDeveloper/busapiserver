@@ -9,6 +9,7 @@ no network access.
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -21,6 +22,7 @@ from unittest.mock import Mock, patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app import db
 from app.api.integrations import router as integrations_router
 from app.auth_service import OAuthIdentity, _upsert_login, confirm_account_merge, link_oauth_identity
 from app.config import Settings
@@ -1389,6 +1391,27 @@ class IntegrationSchemaMigrationTests(unittest.TestCase):
         (client_id, external_user_id, account_id, kind, payload_json, created_at, expires_at)
     VALUES ('discord-bot', '111111111111111111', 1, 'arrival_reminder', '{}', 1, 4102444800);
     """
+
+    def test_upgrade_holds_the_writer_lock_before_checking_for_link_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "app.db"
+            with get_connection(path) as contender:
+                contender.executescript(self.EARLIER_TABLES)
+                contender.execute("PRAGMA busy_timeout = 0")
+                migrate = db._migrate_integration_link_binding
+
+                def check_lock(connection):
+                    # A second worker cannot change the schema between the
+                    # first worker's table_info and ALTER TABLE.
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        contender.execute("BEGIN IMMEDIATE")
+                    migrate(connection)
+
+                with patch.object(db, "_migrate_integration_link_binding", side_effect=check_lock) as upgrade:
+                    init_app_db(path)
+                upgrade.assert_called_once()
+                contender.execute("BEGIN IMMEDIATE")  # released on successful migration
+                contender.rollback()
 
     def test_link_columns_are_added_idempotently_and_unbound_rows_never_go_out(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

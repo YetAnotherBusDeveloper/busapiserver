@@ -790,10 +790,13 @@ def init_app_db(db_path: str | Path) -> None:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     with get_connection(db_path) as connection:
         connection.executescript(APP_SCHEMA_SQL)
-        _migrate_account_devices_add_device_name(connection)
-        _migrate_feedback_optional_details(connection)
-        _migrate_integration_link_binding(connection)
-        connection.commit()
+        # Take the writer lock *after* executescript and before any table_info
+        # checks. Concurrent workers must see the preceding worker's ALTERs.
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _migrate_account_devices_add_device_name(connection)
+            _migrate_feedback_optional_details(connection)
+            _migrate_integration_link_binding(connection)
 
 
 # Tables that hold application data (auth, analytics, announcements, feedback,
