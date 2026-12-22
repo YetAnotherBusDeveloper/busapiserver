@@ -345,6 +345,85 @@ class ReplicaSyncTests(ClusterSyncTestCase):
             self.assertEqual(sync.sync_once(), "unchanged")
             self.assertEqual(request.call_args.kwargs["headers"]["If-None-Match"], f'"{new}"')
 
+    def test_remote_manifest_requires_the_sanitized_format_before_reuse(self) -> None:
+        sync = self.make_sync()
+        sync.sync_once()
+        active = sync.store.active
+        self.bump_primary()
+        self.publisher.ensure_current()
+        for version in (1, None, "2", True, 2.0, 3):
+            payload = dict(self.publisher.manifest)
+            if version is None:
+                del payload["format"]
+            else:
+                payload["format"] = version
+            with self.subTest(format=version), mock.patch.object(
+                sync._client, "sync_request", return_value=httpx.Response(200, json=payload)
+            ):
+                with self.assertRaises(SyncError) as error:
+                    sync.sync_once()
+                self.assertEqual(error.exception.code, "invalid_manifest")
+                self.assertEqual(sync.store.active, active)
+                self.assertFalse(sync.store.directory(payload["generation"]).exists())
+
+    def test_restart_discards_legacy_previous(self) -> None:
+        self._assert_restart_ignores_legacy(corrupt_active=False)
+
+    def test_restart_falls_back_when_active_lacks_format(self) -> None:
+        self._assert_restart_ignores_legacy(corrupt_active=True)
+
+    def _assert_restart_ignores_legacy(self, *, corrupt_active: bool) -> None:
+        sync = self.make_sync()
+        sync.sync_once()
+        first = sync.store.active
+        self.bump_primary()
+        self.publisher.ensure_current()
+        sync.sync_once()
+        sync.run_pending_delta(force=True)
+        second = sync.store.active
+        pointer = sync.store.root / "active.json"
+        bad, good = (second, first) if corrupt_active else (first, second)
+        bad_path = sync.store.directory(bad) / "manifest.json"
+        manifest = json.loads(bad_path.read_text(encoding="utf-8"))
+        if corrupt_active:
+            del manifest["format"]
+        else:
+            manifest["format"] = 1
+        bad_path.write_text(json.dumps(manifest), encoding="utf-8")
+        set_db_path_overrides(None)
+        store = GenerationStore(self.replica_settings, self.config.generations_dir)
+        self.assertFalse(store.is_complete(bad))
+        self.assertEqual(store.load(), good)
+        self.assertIsNone(store.previous)
+        self.assertEqual(resolve_db_path(self.replica_settings.db_path), store.directory(good) / "bus.db")
+        saved = json.loads(pointer.read_text(encoding="utf-8"))
+        self.assertEqual(saved["generation"], good)
+        self.assertIsNone(saved["previous"])
+        self.assertFalse(store.directory(bad).exists())
+
+    def test_same_id_legacy_cache_is_redownloaded_and_not_served_on_startup(self) -> None:
+        sync = self.make_sync()
+        sync.sync_once()
+        active = sync.store.active
+        path = sync.store.directory(active) / "manifest.json"
+        payload = {**self.publisher.manifest, "format": 1}
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        set_db_path_overrides(None)
+        restarted = self.make_sync()
+        self.assertIsNone(restarted.store.load())
+        self.assertIsNone(restarted.store.active)
+        self.assertFalse(path.exists())
+        path.parent.mkdir()
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        for item in payload["files"]:
+            file = path.parent / item["file"]
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(b"legacy")
+        self.assertEqual(restarted.sync_once(), "activated")
+        self.assertEqual(restarted.store.active, active)
+        self.assertEqual(restarted.store.manifest(active)["format"], 2)
+        self.assertGreater(self.replica_version(), 0)
+
     def test_activation_serves_primary_versions_without_bumping(self) -> None:
         sync = self.make_sync()
         self.assertEqual(sync.sync_once(), "activated")

@@ -32,7 +32,6 @@ import hashlib
 import os
 from pathlib import Path
 import random
-import re
 import shutil
 import sqlite3
 import threading
@@ -44,12 +43,13 @@ import httpx
 
 from app.cluster.config import ClusterConfig
 from app.cluster.snapshots import (
-    FILE_PATTERN,
     GENERATION_PATTERN,
-    NAME_PATTERN,
+    SnapshotError,
     atomic_write_json,
     manifest_etag,
+    read_generation_manifest,
     read_json,
+    validate_manifest as validate_snapshot_manifest,
 )
 from app.db import init_db, update_db_path_overrides
 from app.logging_utils import get_logger
@@ -57,10 +57,8 @@ from app.route_aliases import reset_route_alias_cache
 
 LOGGER = get_logger("cluster.replica_sync")
 
-_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _DOWNLOAD_CHUNK = 1024 * 1024
 _DISK_HEADROOM_BYTES = 64 * 1024 * 1024
-_ETA_KEY = ("routeid", "direction", "from_seq", "to_seq")
 
 
 class SyncError(RuntimeError):
@@ -70,43 +68,10 @@ class SyncError(RuntimeError):
 
 
 def validate_manifest(payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise SyncError("invalid_manifest", "manifest is not an object")
-    generation = payload.get("generation")
-    if not isinstance(generation, str) or not GENERATION_PATTERN.fullmatch(generation):
-        raise SyncError("invalid_manifest", "invalid generation id")
-    files = payload.get("files")
-    if not isinstance(files, list) or not files:
-        raise SyncError("invalid_manifest", "manifest lists no files")
-    seen_names: set[str] = set()
-    seen_files: set[str] = set()
-    for item in files:
-        if not isinstance(item, dict):
-            raise SyncError("invalid_manifest", "invalid file entry")
-        name = item.get("name")
-        relative = item.get("file")
-        if not isinstance(name, str) or not NAME_PATTERN.fullmatch(name):
-            raise SyncError("invalid_manifest", "invalid database name")
-        # FILE_PATTERN admits only bus.db and downloads/<name>.db: no "..",
-        # no absolute paths, no separators beyond the one fixed directory.
-        if not isinstance(relative, str) or not FILE_PATTERN.fullmatch(relative):
-            raise SyncError("invalid_manifest", "invalid file path")
-        if (name == "main") != (relative == "bus.db"):
-            raise SyncError("invalid_manifest", "main database must be bus.db")
-        if not isinstance(item.get("sha256"), str) or not _SHA256_PATTERN.fullmatch(item["sha256"]):
-            raise SyncError("invalid_manifest", "invalid sha256")
-        for key in ("size", "version", "updated_at"):
-            if not isinstance(item.get(key), int) or isinstance(item.get(key), bool) or item[key] < 0:
-                raise SyncError("invalid_manifest", f"invalid {key}")
-        if not isinstance(item.get("content_hash"), str):
-            raise SyncError("invalid_manifest", "invalid content_hash")
-        if name in seen_names or relative in seen_files:
-            raise SyncError("invalid_manifest", "duplicate entry")
-        seen_names.add(name)
-        seen_files.add(relative)
-    if "main" not in seen_names:
-        raise SyncError("invalid_manifest", "manifest has no main database")
-    return payload
+    try:
+        return validate_snapshot_manifest(payload)
+    except SnapshotError as exc:
+        raise SyncError(exc.code, str(exc)) from exc
 
 
 class GenerationStore:
@@ -125,26 +90,26 @@ class GenerationStore:
         return self.root / generation
 
     def manifest(self, generation: str | None) -> dict[str, Any] | None:
-        if not generation:
-            return None
-        return read_json(self.directory(generation) / "manifest.json")
+        return read_generation_manifest(self.root, generation)
 
-    def is_complete(self, generation: str) -> bool:
+    def is_complete(self, generation: str | None) -> bool:
         manifest = self.manifest(generation)
-        if not manifest or manifest.get("generation") != generation:
+        if not generation or not manifest:
             return False
         return all(
             (self.directory(generation) / item["file"]).is_file()
-            for item in manifest.get("files", [])
+            for item in manifest["files"]
         )
 
     def local_paths(self, generation: str) -> dict[str, Path]:
         """Map configured database paths of this node to the generation files."""
-        manifest = self.manifest(generation) or {}
+        manifest = self.manifest(generation)
+        if not manifest:
+            raise SyncError("invalid_manifest", "cannot activate an invalid generation")
         directory = self.directory(generation)
         settings = self._settings
         mapping: dict[str, Path] = {}
-        for item in manifest.get("files", []):
+        for item in manifest["files"]:
             name = item["name"]
             source = directory / item["file"]
             if name == "main":
@@ -168,20 +133,31 @@ class GenerationStore:
     def load(self) -> str | None:
         """Activate the recorded generation at startup (last-known-good)."""
         pointer = read_json(self._pointer_path) or {}
-        for key in ("generation", "previous"):
-            generation = pointer.get(key)
-            if isinstance(generation, str) and GENERATION_PATTERN.fullmatch(generation) and self.is_complete(generation):
-                self.active = generation
-                self.previous = pointer.get("previous") if key == "generation" else None
-                self.activated_at = time.time()
-                self.apply_overrides(generation)
-                if key == "previous":
-                    LOGGER.warning("active generation missing; fell back to previous %s", generation)
-                return generation
-        return None
+        generation = pointer.get("generation")
+        previous = pointer.get("previous")
+        if previous == generation or not self.is_complete(previous):
+            previous = None
+        if not self.is_complete(generation):
+            generation, previous = previous, None
+            if generation:
+                LOGGER.warning("active generation invalid; fell back to previous %s", generation)
+        if (generation, previous) != (pointer.get("generation"), pointer.get("previous")):
+            atomic_write_json(
+                self._pointer_path, {**pointer, "generation": generation, "previous": previous}
+            )
+            self.collect_garbage({generation, previous})
+        if generation:
+            self.apply_overrides(generation)
+            self.activated_at = time.time()
+        self.active, self.previous = generation, previous
+        return generation
 
     def activate(self, generation: str) -> None:
+        if not self.is_complete(generation):
+            raise SyncError("invalid_manifest", "cannot activate an incomplete generation")
         previous = self.active if self.active != generation else self.previous
+        if not self.is_complete(previous):
+            previous = None
         atomic_write_json(
             self._pointer_path,
             {"generation": generation, "previous": previous, "activated_at": int(time.time())},
