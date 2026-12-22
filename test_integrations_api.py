@@ -740,6 +740,39 @@ class ReminderTests(IntegrationApiTestBase):
         self.assertEqual([event["payload"]["eta_seconds"] for event in events], [55])
         self.assertEqual(len(self.sent_messages), 1)
 
+    def test_only_the_old_stop_is_suppressed_in_a_fresh_mixed_age_cache_entry(self) -> None:
+        now = self.at("2026-12-07T08:00:00")
+        settings = replace(self.settings, tdx_cities=("Taipei",), realtime_cache_ttl=15)
+        service = RealtimeService(settings, Mock())
+        for stopid in ("1001", "1002"):
+            self.assertEqual(self.create(stopid=stopid).status_code, 201)
+        snapshot = self.snapshot(now - 5, 120, age=0)
+        snapshot["paths"][0]["stops"].insert(0, {
+            "stopid": "1001", "eta": 60, "updated_at": now - 95, "eta_reference_at": now - 5,
+        })
+        with patch("app.sync_realtime.time", wraps=time) as clock:
+            clock.time.return_value = now
+            service._set_cached("TPE307", snapshot)
+            self.assertTrue(service.get_snapshot("TPE307")["stale"])  # UI still warns about the route
+            result = evaluate_reminders(
+                settings, batch_snapshot_provider=service.get_batch_snapshots, now=now,
+            )
+            self.assertEqual((result.evaluated, result.fired), (2, 1))
+            [event] = lease_events(settings, client_id="discord-bot")
+            self.assertEqual((event["payload"]["stopid"], event["payload"]["eta_seconds"]), ("1002", 115))
+            self.assertEqual(len(self.sent_messages), 1)
+
+            # A failed forced refresh while the entry is still within its TTL
+            # must override the old stop warning, including on subsequent hits.
+            with patch.object(service, "_refresh_city_cache", side_effect=TimeoutError):
+                fallback = service.get_snapshot("TPE307", force_refresh=True)
+            for retained in (fallback, service.get_batch_snapshots(["TPE307"])["TPE307"]):
+                self.assertEqual(estimate_for_stop(retained, pathid=0, stopid="1002", now=now).status, "no_realtime")
+            service._set_cached("TPE307", snapshot)
+            clock.time.return_value = now + 16
+            expired = service._get_cached("TPE307", allow_expired=True)
+            self.assertEqual(estimate_for_stop(expired, pathid=0, stopid="1002", now=now + 16).status, "no_realtime")
+
     def test_stop_observation_and_countdown_reference_have_independent_freshness_limits(self) -> None:
         now = self.at("2026-12-07T08:00:00")
         for age, reference_age, expected in (

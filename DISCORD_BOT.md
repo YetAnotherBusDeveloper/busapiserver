@@ -101,7 +101,7 @@ App 推播（遠端行程、App 提醒）沿用既有的 `FCM_SERVICE_ACCOUNT_JS
 
 - 排程：每週時段（`{weekdays:[1..7], start:"HH:MM", end:"HH:MM"}`，Asia/Taipei，`start < end`，最長 6 小時）或單次（`{once_minutes: 5..180}`）。
 - `threshold_minutes` 1–30；`channels` 為 `discord`、`app` 或兩者；每個帳號最多 20 個。
-- 背景工作（primary，預設每 30 秒）將當輪需要的路線合併查詢，沿用即時服務的城市批次與快取。標記為 `stale`、缺少本站觀測時間或超過 90 秒的資料不觸發提醒。以 `eta_reference_at` 為倒數基準，取最早到站的車輛。
+- 背景工作（primary，預設每 30 秒）將當輪需要的路線合併查詢，沿用即時服務的城市批次與快取。若整條路線只是因部分站牌過舊而標記 `stale`（`stale_reason=stop_age`），仍逐站判斷；更新失敗、快取逾期或原因不明的 `stale` 資料不觸發。本站必須有觀測時間，觀測與倒數基準都不得超過 90 秒。以 `eta_reference_at` 為倒數基準，取最早到站的車輛。
 - 每個時段（每天）最多觸發一次；單次提醒觸發後自動停用，時段結束仍未觸發則送出 `arrival_reminder_expired`。
 - `last_status`：`waiting`、`no_realtime`（無即時資料）、`not_operating`（未發車／末班已過等訊息）、`fired`、`expired`。
 - App 推播類型 `arrival_reminder`，點擊開啟該站的路線頁。

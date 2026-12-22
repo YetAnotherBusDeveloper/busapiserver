@@ -34,7 +34,7 @@ from typing import Any, Callable
 from app.config import Settings
 from app.db import get_connection
 from app.logging_utils import get_logger
-from app.sync_realtime import REALTIME_MAX_AGE_SECONDS
+from app.sync_realtime import REALTIME_MAX_AGE_SECONDS, STALE_REASON_STOP_AGE
 
 from .actors import AccountActor
 from .common import IntegrationError, dumps, loads_object, new_public_id, now_seconds
@@ -392,9 +392,9 @@ def _recent_age(timestamp: Any, now: int) -> int | None:
 
 def estimate_for_stop(snapshot: dict[str, Any] | None, *, pathid: int, stopid: str, now: int) -> StopEstimate:
     """The soonest fresh arrival estimate for one stop of a realtime snapshot."""
-    # A failed refresh can retain a displayable ETA and extend the cache TTL.
-    # That is not a successful observation, even if its source is recent.
-    if not snapshot or snapshot.get("stale"):
+    # Only a warning caused solely by old stops allows per-stop evaluation.
+    # Expired previews, failed refreshes and unqualified stale data never do.
+    if not snapshot or (snapshot.get("stale") and snapshot.get("stale_reason") != STALE_REASON_STOP_AGE):
         return StopEstimate("no_realtime")
     bucket = None
     for path in snapshot.get("paths") or []:

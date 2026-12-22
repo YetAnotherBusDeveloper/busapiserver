@@ -61,6 +61,7 @@ BACKFILL_MAX_ANCHOR_STOP_DISTANCE_METERS = 150.0
 BACKFILL_MAX_DISAPPEARANCE_SECONDS = 90
 BACKFILL_MAX_BUS_AGE_SECONDS = 90
 REALTIME_MAX_AGE_SECONDS = 90
+STALE_REASON_STOP_AGE = "stop_age"
 TAICHUNG_MAX_CONDITIONAL_BATCHES = 256
 DISTANCE_FALLBACK_ROUTE_FACTOR = 1.15
 DISTANCE_FALLBACK_SPEED_METERS_PER_SECOND = 5.5
@@ -1179,7 +1180,7 @@ class RealtimeService:
                 recent = self._get_cached(routeid, allow_expired=True)
                 if recent is not None and self._has_usable_recent_eta(recent):
                     self._refresh_city_in_background(city, routeid, static_route)
-                    return dict(recent, stale=True)
+                    return dict(recent, stale=True, stale_reason="expired")
                 eta_first = self._get_eta_first_snapshot(city, routeid, static_route)
                 if eta_first is not None:
                     return eta_first
@@ -1208,7 +1209,7 @@ class RealtimeService:
                         city,
                     )
                     self._revalidate_cached(routeid, stale=True)
-                    return dict(stale, stale=True)
+                    return dict(stale, stale=True, stale_reason="refresh_failed")
                 raise
 
             cached = self._get_cached(routeid, allow_expired=True)
@@ -1293,7 +1294,7 @@ class RealtimeService:
             stale = self._get_cached(routeid, allow_expired=True)
             if stale is not None:
                 self._revalidate_cached(routeid, stale=True)
-                return dict(stale, stale=True)
+                return dict(stale, stale=True, stale_reason="refresh_failed")
             raise load.error
         return self._get_cached(routeid, allow_expired=True)
 
@@ -2068,7 +2069,7 @@ class RealtimeService:
             if stale is not None:
                 LOGGER.warning("using stale realtime cache routeid=%s after single-route refresh failure", routeid)
                 self._revalidate_cached(routeid, stale=True)
-                return dict(stale, stale=True)
+                return dict(stale, stale=True, stale_reason="refresh_failed")
             raise
 
         self._set_cached(routeid, snapshot)
@@ -2359,14 +2360,20 @@ class RealtimeService:
                 return None
             snapshot = copy.deepcopy(entry.snapshot)
             snapshot["stale"] = entry.stale or entry.expires_at < now
+            if snapshot["stale"]:
+                snapshot["stale_reason"] = "refresh_failed" if entry.stale else "expired"
         _prune_expired_backfill(snapshot, now_ts=int(now))
+        if snapshot["stale"]:
+            return snapshot
         for path in snapshot.get("paths", []):
             for stop in path.get("stops", []):
                 source_time = stop.get("updated_at") or snapshot.get("eta_reference_at")
                 if source_time is not None and now - source_time > REALTIME_MAX_AGE_SECONDS:
-                    # Retain the last known ETA/buses instead of blanking them:
-                    # the client keeps showing them, so just flag the snapshot.
+                    # Keep the route-level warning for display, but distinguish
+                    # it from a failed refresh: other stops may still be fresh.
                     snapshot["stale"] = True
+                    snapshot["stale_reason"] = STALE_REASON_STOP_AGE
+                    return snapshot
         return snapshot
 
     def _set_cached(self, routeid: str, snapshot: dict[str, Any]) -> None:
