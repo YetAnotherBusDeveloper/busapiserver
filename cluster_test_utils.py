@@ -13,6 +13,7 @@ import time
 import httpx
 
 from app.cluster.config import ClusterConfig
+from app.cluster.snapshots import manifest_etag
 from app.config import get_settings
 from app.db import (
     get_connection,
@@ -165,9 +166,10 @@ def publisher_transport(publisher, *, mutate=None) -> httpx.MockTransport:
             manifest = publisher.manifest
             if manifest is None:
                 return httpx.Response(404)
-            if request.headers.get("if-none-match") == publisher.manifest_etag:
-                return httpx.Response(304)
-            return httpx.Response(200, json=manifest, headers={"etag": publisher.manifest_etag})
+            etag = manifest_etag(manifest)
+            if request.headers.get("if-none-match") == etag:
+                return httpx.Response(304, headers={"etag": etag})
+            return httpx.Response(200, json=manifest, headers={"etag": etag})
         prefix = "/internal/v1/static/generations/"
         if path.startswith(prefix):
             generation, _, relative = path[len(prefix):].partition("/")

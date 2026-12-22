@@ -48,10 +48,12 @@ from app.cluster.snapshots import (
     GENERATION_PATTERN,
     NAME_PATTERN,
     atomic_write_json,
+    manifest_etag,
     read_json,
 )
 from app.db import init_db, update_db_path_overrides
 from app.logging_utils import get_logger
+from app.route_aliases import reset_route_alias_cache
 
 LOGGER = get_logger("cluster.replica_sync")
 
@@ -161,6 +163,7 @@ class GenerationStore:
         directories = {str(Path(self._settings.download_db_path).parent): directory / "downloads"}
         update_db_path_overrides(files, directories, remove=self._applied_keys)
         self._applied_keys = [*files, *directories]
+        reset_route_alias_cache()
 
     def load(self) -> str | None:
         """Activate the recorded generation at startup (last-known-good)."""
@@ -577,6 +580,10 @@ class ReplicaSynchronizer:
             raise SyncError("invalid_manifest", "manifest is not JSON") from exc
         generation = manifest["generation"]
         etag = response.headers.get("etag")
+        if etag != manifest_etag(manifest):
+            # Older primaries could race publication and tag an old body with
+            # a newer generation. Poll unconditionally rather than get stuck.
+            etag = None
 
         if generation == self.store.active:
             self._etag = etag

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+from dataclasses import replace
 import hashlib
 import json
 import shutil
@@ -13,6 +14,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import httpx
 
 from app.cluster.replica_sync import (
     GenerationStore,
@@ -20,7 +24,7 @@ from app.cluster.replica_sync import (
     SyncError,
     validate_manifest,
 )
-from app.cluster.snapshots import SnapshotPublisher, backup_database, read_published_versions
+from app.cluster.snapshots import SnapshotError, SnapshotPublisher, backup_database, read_published_versions
 from app.db import (
     APP_SCHEMA_SQL,
     APP_TABLES,
@@ -34,6 +38,7 @@ from app.db import (
     resolve_db_path,
     set_db_path_overrides,
 )
+from app.route_aliases import get_route_alias_index, reset_route_alias_cache
 from cluster_test_utils import (
     FakePrimaryClient,
     make_settings,
@@ -58,6 +63,7 @@ class ClusterSyncTestCase(unittest.TestCase):
 
     def tearDown(self) -> None:
         set_db_path_overrides(None)
+        reset_route_alias_cache()
         for client in self.clients:
             client.close()
         self._tmp.cleanup()
@@ -79,6 +85,72 @@ class ClusterSyncTestCase(unittest.TestCase):
 
 
 class SnapshotPublisherTests(ClusterSyncTestCase):
+    def test_missing_required_files_or_versions_keep_the_published_generation(self) -> None:
+        good = self.publisher.ensure_current()
+        self.bump_primary()
+        settings = self.primary_settings
+        for path in (settings.city_db_path("Taipei"), settings.download_db_path):
+            with self.subTest(missing=path.name):
+                moved = path.rename(path.with_suffix(".away"))
+                try:
+                    with self.assertRaises(SnapshotError):
+                        self.publisher.ensure_current()
+                    self.assertEqual(self.publisher.current_generation, good)
+                    self.assertIsNotNone(self.publisher.generation_file(good, "downloads/Taipei.db"))
+                    self.assertFalse(path.exists())  # not recreated as an empty DB
+                finally:
+                    moved.rename(path)
+        with get_connection(settings.db_path) as connection, connection:
+            connection.execute("DELETE FROM database_versions WHERE name = 'Taipei'")
+        with self.assertRaises(SnapshotError):
+            self.publisher.ensure_current()
+        self.assertEqual(self.publisher.current_generation, good)
+        self.bump_primary()
+        self.assertNotEqual(self.publisher.ensure_current(), good)
+        self.assertIsNone(self.publisher.last_error)
+
+    def test_custom_download_basename_is_not_a_wire_path(self) -> None:
+        download = self.primary_settings.download_db_path
+        for index, name in enumerate(("bus.v2.db", "123.db", "a" * 65 + ".db", "custom-db.db")):
+            with self.subTest(name=name):
+                custom = download.with_name(name)
+                shutil.copyfile(download, custom)
+                publisher = SnapshotPublisher(
+                    replace(self.primary_settings, download_db_path=custom),
+                    self.root / f"snapshots-{index}", node_id="p1",
+                )
+                generation = publisher.ensure_current()
+                manifest = validate_manifest(publisher.manifest)
+                item = next(item for item in manifest["files"] if item["name"] == "download")
+                self.assertEqual(item["file"], "downloads/bus.db")
+                self.assertTrue(publisher.generation_file(generation, item["file"]).is_file())
+
+    def test_alias_only_changes_reach_replicas_without_bumping_client_versions(self) -> None:
+        path = self.primary_settings.db_path
+        with get_connection(path) as connection, connection:
+            connection.execute("INSERT INTO route_uids VALUES ('OLD', 0, 'TPE100')")
+        first = self.publisher.ensure_current()
+        sync = self.make_sync()
+        sync.sync_once()
+        version = self.replica_version()
+        old_index = get_route_alias_index(self.replica_settings)
+        self.assertEqual(old_index.route_uid_for("TPE100"), "OLD")
+        with get_connection(path) as connection, connection:
+            connection.execute("UPDATE route_uids SET route_uid = 'NEW'")
+        second = self.publisher.ensure_current()
+        self.assertNotEqual(first, second)
+        self.assertEqual(sync.sync_once(), "activated")
+        self.assertEqual(self.replica_version(), version)
+        self.assertEqual(get_route_alias_index(self.replica_settings).route_uid_for("TPE100"), "NEW")
+        with get_connection(path) as connection, connection:
+            connection.execute("INSERT INTO route_subroutes VALUES ('SUB', 'TPE100', 0)")
+        third = self.publisher.ensure_current()
+        self.assertNotEqual(second, third)
+        sync.run_pending_delta(force=True)
+        self.assertEqual(sync.sync_once(), "activated")
+        self.assertEqual(self.replica_version(), version)
+        self.assertEqual(get_route_alias_index(self.replica_settings).canonical("SUB"), "TPE100")
+
     def test_snapshot_matches_published_versions_and_hashes(self) -> None:
         generation = self.publisher.ensure_current()
         manifest = self.publisher.manifest
@@ -255,6 +327,23 @@ class ReplicaSyncTests(ClusterSyncTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.publisher.ensure_current()
+
+    def test_mismatched_etag_does_not_pin_an_old_generation(self) -> None:
+        sync = self.make_sync()
+        self.assertEqual(sync.sync_once(), "activated")
+        old = self.publisher.manifest
+        self.bump_primary()
+        new = self.publisher.ensure_current()
+        with mock.patch.object(
+            sync._client, "sync_request",
+            return_value=httpx.Response(200, json=old, headers={"etag": f'"{new}"'}),
+        ):
+            self.assertEqual(sync.sync_once(), "unchanged")
+        self.assertEqual(sync.sync_once(), "activated")
+        self.assertEqual(sync.store.active, new)
+        with mock.patch.object(sync._client, "sync_request", wraps=sync._client.sync_request) as request:
+            self.assertEqual(sync.sync_once(), "unchanged")
+            self.assertEqual(request.call_args.kwargs["headers"]["If-None-Match"], f'"{new}"')
 
     def test_activation_serves_primary_versions_without_bumping(self) -> None:
         sync = self.make_sync()

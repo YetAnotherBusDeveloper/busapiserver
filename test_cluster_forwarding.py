@@ -377,6 +377,27 @@ class PrimarySideTests(unittest.TestCase):
         response = self.client.get("/internal/v1/status", headers=harness.calls[0].headers)
         self.assertEqual(response.status_code, 404)
 
+    def test_manifest_etag_belongs_to_the_body_even_during_publication(self) -> None:
+        # Simulate a pointer swap just after the endpoint captured the body.
+        old, new = ({"generation": char * 24} for char in "ab")
+        publisher = mock.Mock()
+        type(publisher).manifest = mock.PropertyMock(side_effect=[old, new, new])
+        publisher.manifest_etag = f'"{new["generation"]}"'
+        self.runtime.publisher = publisher
+        headers = {"x-yabus-internal-token": INTERNAL_TOKEN}
+        url = "/internal/v1/static/manifest"
+        first = self.client.get(url, headers=headers)
+        self.assertEqual(first.json(), old)
+        self.assertEqual(first.headers["etag"], f'"{old["generation"]}"')
+        headers["If-None-Match"] = first.headers["etag"]
+        second = self.client.get(url, headers=headers)
+        self.assertEqual(second.json(), new)
+        headers["If-None-Match"] = second.headers["etag"]
+        unchanged = self.client.get(url, headers=headers)
+        self.assertEqual(unchanged.status_code, 304)
+        self.assertEqual(unchanged.headers["etag"], second.headers["etag"])
+        self.assertEqual(unchanged.content, b"")
+
     def test_mcp_guard_counts_each_forwarded_peer_not_the_replica(self) -> None:
         root = self.root / "replica"
         settings = make_settings(root)
