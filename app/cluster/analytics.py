@@ -12,6 +12,7 @@ accumulate locally (bounded; the oldest are dropped and counted beyond
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import threading
@@ -57,26 +58,28 @@ _MAX_TEXT = {"method": 16, "endpoint": 300, "path": 2048, "user_agent": 500}
 def _connect(path: Path) -> sqlite3.Connection:
     connection = sqlite3.connect(path, timeout=10)
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA journal_mode = WAL")
-    connection.execute("PRAGMA busy_timeout = 10000")
     return connection
 
 
 def init_spool(path: Path) -> str:
     """Create the spool database if needed and return its epoch."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = _connect(path)
-    try:
+    with closing(_connect(path)) as connection, connection:
+        # Switching a new file to WAL can return BUSY immediately if two
+        # processes attempt the same lock upgrade. WAL persists after init.
+        for attempt in range(5):
+            try:
+                connection.execute("PRAGMA journal_mode = WAL").fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or attempt == 4:
+                    raise
+                time.sleep(0.01 * 2**attempt)
         connection.executescript(SPOOL_SCHEMA_SQL)
-        row = connection.execute("SELECT value FROM spool_meta WHERE key = 'epoch'").fetchone()
-        if row is None:
-            epoch = uuid.uuid4().hex
-            connection.execute("INSERT INTO spool_meta (key, value) VALUES ('epoch', ?)", (epoch,))
-            connection.commit()
-            return epoch
-        return row["value"]
-    finally:
-        connection.close()
+        connection.execute(
+            "INSERT OR IGNORE INTO spool_meta (key, value) VALUES ('epoch', ?)", (uuid.uuid4().hex,)
+        )
+        return connection.execute("SELECT value FROM spool_meta WHERE key = 'epoch'").fetchone()[0]
 
 
 class AnalyticsShipper:
@@ -113,23 +116,18 @@ class AnalyticsShipper:
             return None
 
     def enforce_cap(self) -> int:
-        connection = _connect(self.spool_path)
-        try:
-            count = int(connection.execute("SELECT COUNT(*) FROM request_analytics").fetchone()[0])
-            excess = count - self._config.analytics_spool_max_rows
-            if excess <= 0:
-                return 0
-            with connection:
-                connection.execute(
-                    "DELETE FROM request_analytics WHERE id IN "
-                    "(SELECT id FROM request_analytics ORDER BY id LIMIT ?)",
-                    (excess,),
-                )
-            self.dropped_rows += excess
-            LOGGER.warning("analytics spool full; dropped %d oldest rows", excess)
-            return excess
-        finally:
-            connection.close()
+        # Determine the cutoff and prune in one statement. A concurrent
+        # shipper sees the new population and cannot drop the excess twice.
+        with closing(_connect(self.spool_path)) as connection, connection:
+            dropped = connection.execute(
+                "DELETE FROM request_analytics WHERE id <= "
+                "(SELECT id FROM request_analytics ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                (self._config.analytics_spool_max_rows,),
+            ).rowcount
+        if dropped:
+            self.dropped_rows += dropped
+            LOGGER.warning("analytics spool full; dropped %d oldest rows", dropped)
+        return dropped
 
     def ship_once(self) -> int:
         """Ship one batch. Returns the number of rows acknowledged."""

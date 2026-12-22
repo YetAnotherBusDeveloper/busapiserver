@@ -545,7 +545,6 @@ def _configure_connection(connection: sqlite3.Connection) -> sqlite3.Connection:
 # afterwards lands in the new generation while open ones finish on the old one.
 # Keys are canonical paths of the configured files (settings.db_path, ...).
 _db_path_overrides: dict[str, Path] = {}
-_db_dir_overrides: dict[str, Path] = {}
 _db_path_overrides_lock = threading.Lock()
 
 
@@ -553,30 +552,17 @@ def _canonical_db_path(db_path: str | Path) -> str:
     return os.path.normcase(os.path.abspath(os.fspath(db_path)))
 
 
-def set_db_path_overrides(
-    files: dict[str | Path, str | Path] | None = None,
-    directories: dict[str | Path, str | Path] | None = None,
-) -> None:
-    """Atomically replace the path overrides (``None``/empty clears them).
-
-    ``files`` maps a configured database path to the file actually opened.
-    ``directories`` maps a configured directory to a replacement directory for
-    files that have no exact mapping (per-city download databases).
-    """
-    global _db_path_overrides, _db_dir_overrides
+def set_db_path_overrides(files: dict[str | Path, str | Path] | None = None) -> None:
+    """Atomically replace exact file mappings (``None``/empty clears them)."""
+    global _db_path_overrides
     new_files = {_canonical_db_path(key): Path(value) for key, value in (files or {}).items()}
-    new_dirs = {
-        _canonical_db_path(key): Path(value) for key, value in (directories or {}).items()
-    }
     with _db_path_overrides_lock:
         # Rebind instead of mutating so lock-free readers see either mapping whole.
         _db_path_overrides = new_files
-        _db_dir_overrides = new_dirs
 
 
 def update_db_path_overrides(
     files: dict[str | Path, str | Path] | None = None,
-    directories: dict[str | Path, str | Path] | None = None,
     *,
     remove: Iterable[str | Path] = (),
 ) -> None:
@@ -585,34 +571,22 @@ def update_db_path_overrides(
     Lets one owner (a replica's generation store) swap its own mappings without
     disturbing others registered in the same process.
     """
-    global _db_path_overrides, _db_dir_overrides
+    global _db_path_overrides
     with _db_path_overrides_lock:
         new_files = dict(_db_path_overrides)
-        new_dirs = dict(_db_dir_overrides)
         for key in remove:
-            canonical = _canonical_db_path(key)
-            new_files.pop(canonical, None)
-            new_dirs.pop(canonical, None)
+            new_files.pop(_canonical_db_path(key), None)
         new_files.update({_canonical_db_path(k): Path(v) for k, v in (files or {}).items()})
-        new_dirs.update({_canonical_db_path(k): Path(v) for k, v in (directories or {}).items()})
         _db_path_overrides = new_files
-        _db_dir_overrides = new_dirs
 
 
 def resolve_db_path(db_path: str | Path) -> Path:
     """Return the file a configured database path currently refers to."""
     files = _db_path_overrides
-    directories = _db_dir_overrides
-    if not files and not directories:
-        return Path(db_path)
-    key = _canonical_db_path(db_path)
-    override = files.get(key)
-    if override is not None:
-        return override
-    if directories:
-        directory = directories.get(os.path.dirname(key))
-        if directory is not None:
-            return directory / os.path.basename(os.fspath(db_path))
+    if files:
+        override = files.get(_canonical_db_path(db_path))
+        if override is not None:
+            return override
     return Path(db_path)
 
 

@@ -435,8 +435,10 @@ class ReplicaSyncTests(ClusterSyncTestCase):
             primary_versions["download"]["content_hash"],
         )
         self.assertTrue(resolve_db_path(self.replica_settings.city_db_path("Taipei")).is_file())
-        # Unknown city databases resolve inside the generation, never to stale local files.
-        self.assertFalse(resolve_db_path(self.replica_settings.city_db_path("Nowhere")).exists())
+        # Unknown city downloads never fall back to stale local files.
+        self.replica_settings.city_db_path("Nowhere").write_bytes(b"stale")
+        self.assertIsNone(sync.store.download_path("Nowhere"))
+        self.assertIsNone(sync.store.download_path("main"))
         self.assertEqual(sync.sync_once(), "unchanged")
 
     def test_new_primary_generation_is_followed(self) -> None:

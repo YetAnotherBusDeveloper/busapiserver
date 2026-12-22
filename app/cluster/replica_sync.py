@@ -130,14 +130,24 @@ class GenerationStore:
         return mapping
 
     def apply_overrides(self, generation: str) -> None:
-        directory = self.directory(generation)
+        # Never remap an entire directory: local DBs (notably the analytics
+        # spool) may be siblings of the configured download DB.
         files = self.local_paths(generation)
-        # Unknown per-city files resolve inside the generation (and 404 there)
-        # instead of falling back to stale local copies.
-        directories = {str(Path(self._settings.download_db_path).parent): directory / "downloads"}
-        update_db_path_overrides(files, directories, remove=self._applied_keys)
-        self._applied_keys = [*files, *directories]
+        update_db_path_overrides(files, remove=self._applied_keys)
+        self._applied_keys = list(files)
         reset_route_alias_cache()
+
+    def download_path(self, city: str | None = None) -> Path | None:
+        """Serve only published downloads, never main, stale or node-local DBs."""
+        generation = self.active
+        manifest = self.manifest(generation)
+        if not generation or not manifest or city in ("main", "download"):
+            return None
+        name = "download" if city is None else city
+        for item in manifest["files"]:
+            if item["name"] == name:
+                return self.directory(generation) / item["file"]
+        return None
 
     def load(self) -> str | None:
         """Activate the recorded generation at startup (last-known-good)."""
