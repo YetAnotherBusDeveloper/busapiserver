@@ -582,6 +582,72 @@ class RuntimeStatePreservationTests(ClusterSyncTestCase):
                 (routeid, from_seq),
             ).fetchone()
 
+    def test_restart_in_grace_replays_late_commits_once_without_the_primary(self) -> None:
+        sync = self.make_sync()
+        sync.sync_once()
+        old = resolve_db_path(self.replica_settings.db_path)
+        with closing(sqlite3.connect(old)) as db, db:
+            db.execute("INSERT INTO stop_travel_times VALUES ('TPE100', 0, 1, 2, 100, 10, 'eta')")
+            db.execute("INSERT INTO tdx_fetch_state VALUES ('eta:a', NULL, 200, 30, 30)")
+            db.execute("INSERT INTO tdx_fetch_state VALUES ('eta:b', NULL, 200, 30, 30)")
+        self.bump_primary()
+        self.publisher.ensure_current()
+        activate = sync.store.activate
+
+        def late_commit(generation):
+            # After the initial copy but before switching the path pointer.
+            with closing(sqlite3.connect(old)) as db, db:
+                db.execute("UPDATE stop_travel_times SET avg_seconds=150, sample_count=20")
+                db.execute("INSERT INTO stop_travel_times VALUES ('TPE100', 0, 2, 3, 77, 1, 'eta')")
+                db.execute("UPDATE tdx_fetch_state SET last_checked_at=90")
+            activate(generation)
+
+        with mock.patch.object(sync.store, "activate", side_effect=late_commit):
+            self.assertEqual(sync.sync_once(), "activated")
+        new = resolve_db_path(self.replica_settings.db_path)
+        with closing(sqlite3.connect(new)) as db, db:
+            db.execute("UPDATE stop_travel_times SET avg_seconds=250, sample_count=20")
+            db.execute("UPDATE tdx_fetch_state SET last_checked_at=120 WHERE resource_key='eta:b'")
+        self.assertFalse(sync.run_pending_delta())
+        sync.stop()
+
+        for _ in range(2):
+            set_db_path_overrides(None)
+            restarted = GenerationStore(self.replica_settings, self.config.generations_dir)
+            self.assertEqual(restarted.load(), sync.store.active)
+            avg, count = self._eta(new)
+            self.assertEqual(count, 30)
+            self.assertAlmostEqual(avg, (1000 + 2000 + 4000) / 30)
+            self.assertEqual(self._eta(new, from_seq=2), (77, 1))
+            with closing(sqlite3.connect(new)) as db:
+                stamps = dict(db.execute("SELECT resource_key, last_checked_at FROM tdx_fetch_state"))
+                self.assertEqual(stamps, {"eta:a": 90, "eta:b": 120})
+
+    def test_failed_delta_is_atomic_and_retried_after_restart_from_single_server(self) -> None:
+        seed_static(self.replica_settings)
+        source = self.replica_settings.db_path
+        sync = self.make_sync()
+        sync.sync_once()
+        new = resolve_db_path(source)
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute("INSERT INTO stop_travel_times VALUES ('TPE100', 0, 1, 2, 120, 3, 'eta')")
+            db.execute("INSERT INTO tdx_fetch_state VALUES ('eta:b', NULL, 200, 101, 101)")
+        with closing(sqlite3.connect(new)) as db, db:
+            db.execute(
+                "CREATE TRIGGER fail_delta BEFORE INSERT ON tdx_fetch_state "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END"
+            )
+        self.assertFalse(sync.run_pending_delta(force=True))
+        self.assertIsNone(self._eta(new))
+        with closing(sqlite3.connect(new)) as db, db:
+            db.execute("DROP TRIGGER fail_delta")
+        set_db_path_overrides(None)
+        restarted = self.make_sync()
+        restarted.store.load()
+        self.assertEqual(self._eta(new), (120, 3))
+        self.assertFalse(restarted.run_pending_delta(force=True))
+        self.assertEqual(restarted.sync_once(), "unchanged")
+
     def test_learned_travel_times_and_fetch_state_survive_activation(self) -> None:
         # Primary learned its own value for a segment and one more segment.
         # (Seeding replaces route rows, which cascades to travel times: seed first.)

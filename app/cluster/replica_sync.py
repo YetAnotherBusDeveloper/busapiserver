@@ -23,11 +23,14 @@ no longer exist are dropped with the route, as the foreign key demands). Writes
 that land on the old generation between that copy and the switch are applied
 afterwards as an exact delta, once in-flight requests have drained
 (``REPLICA_ACTIVATION_GRACE``): learned averages are merged by sample-weighted
-delta, fetch state by newest ``last_checked_at``.
+delta, fetch state by newest ``last_checked_at``. The new main DB journals
+the baseline in the copy transaction and drops it in the replay transaction,
+so restart can finish an interrupted handoff exactly once, even offline.
 """
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
@@ -84,10 +87,16 @@ class GenerationStore:
         self.active: str | None = None
         self.previous: str | None = None
         self.activated_at: float | None = None
+        self.delta_due_at: float | None = None
         self._applied_keys: list[str] = []
 
     def directory(self, generation: str) -> Path:
         return self.root / generation
+
+    def runtime_source(self, generation: str | None) -> Path | None:
+        """Use the original single-server file only for the first handoff."""
+        path = self.directory(generation) / "bus.db" if generation else Path(self._settings.db_path)
+        return path if path.is_file() else None
 
     def manifest(self, generation: str | None) -> dict[str, Any] | None:
         return read_generation_manifest(self.root, generation)
@@ -146,10 +155,14 @@ class GenerationStore:
                 self._pointer_path, {**pointer, "generation": generation, "previous": previous}
             )
             self.collect_garbage({generation, previous})
+        self.active, self.previous = generation, previous
         if generation:
+            # No in-flight requests from the previous process remain. Replay
+            # before serving, without waiting for a successful primary poll.
+            self.delta_due_at = 0
+            self.run_pending_delta(time.time())
             self.apply_overrides(generation)
             self.activated_at = time.time()
-        self.active, self.previous = generation, previous
         return generation
 
     def activate(self, generation: str) -> None:
@@ -167,6 +180,30 @@ class GenerationStore:
         self.active = generation
         self.activated_at = time.time()
 
+    def run_pending_delta(self, now: float, *, force: bool = False) -> bool:
+        if self.delta_due_at is None or not self.active:
+            return False
+        if not force and now < self.delta_due_at:
+            return False
+        target = self.directory(self.active) / "bus.db"
+        source = self.runtime_source(self.previous)
+        try:
+            stats = apply_runtime_delta(source, target, self.previous)
+        except sqlite3.Error as exc:
+            # Keep the source and retry. Advancing would strand the journal.
+            LOGGER.warning("runtime state delta failed: %s", exc)
+            self.delta_due_at = now + 30
+            return False
+        self.delta_due_at = None
+        if stats is None:
+            return False
+        LOGGER.info(
+            "runtime state delta applied eta_rows=%d fetch_rows=%d",
+            stats["eta_rows"], stats["fetch_rows"],
+        )
+        self.collect_garbage({self.active, self.previous})
+        return True
+
     def collect_garbage(self, keep: set[str | None]) -> None:
         if not self.root.exists():
             return
@@ -179,176 +216,135 @@ class GenerationStore:
                 shutil.rmtree(child, ignore_errors=True)
 
 
-def _main_path(store: GenerationStore, generation: str | None, fallback: Path | None) -> Path | None:
-    if generation:
-        path = store.directory(generation) / "bus.db"
-        if path.is_file():
-            return path
-    if fallback is not None and Path(fallback).is_file():
-        return Path(fallback)
-    return None
-
-
 def _connect_plain(path: Path) -> sqlite3.Connection:
-    connection = sqlite3.connect(path, timeout=30)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout = 30000")
+    # These are physical generation paths, not paths subject to overrides.
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True, timeout=30)
+    connection.execute("PRAGMA foreign_keys = ON")
     return connection
 
 
-def merge_runtime_state(source_path: Path | None, target_path: Path) -> dict[str, Any]:
-    """Copy node-local runtime state into a not-yet-active generation.
+def _drop_baseline(db: sqlite3.Connection) -> None:
+    db.execute("DROP TABLE IF EXISTS main.replica_eta_baseline")
+    db.execute("DROP TABLE IF EXISTS main.replica_fetch_baseline")
+    db.execute("DROP TABLE IF EXISTS main.replica_pending_delta")
 
-    Returns the baseline needed for the post-activation delta: the source's
-    eta rows and fetch-state stamps as seen in the same read transaction.
+
+def merge_runtime_state(
+    source_path: Path | None, target_path: Path, *, source_generation: str | None = None,
+) -> int:
+    """Copy runtime rows and journal their exact baseline before activation.
+
+    Only the target is written. Store a generation ID (NULL for a former
+    single-server DB), never a path to be followed on restart.
     """
-    baseline: dict[str, Any] = {"eta": {}, "fetch": {}, "source": str(source_path) if source_path else None}
-    if source_path is None:
-        return baseline
-    target = _connect_plain(target_path)
-    try:
-        target.execute("PRAGMA foreign_keys = ON")
-        target.execute("ATTACH DATABASE ? AS old", (str(source_path),))
-        try:
-            target.execute("BEGIN IMMEDIATE")
-            # Same transaction: the baseline is exactly what was copied.
-            old_tables = {
-                row[0]
-                for row in target.execute("SELECT name FROM old.sqlite_master WHERE type = 'table'")
-            }
-            if "stop_travel_times" in old_tables:
-                for row in target.execute(
-                    "SELECT routeid, direction, from_seq, to_seq, avg_seconds, sample_count "
-                    "FROM old.stop_travel_times WHERE source = 'eta'"
-                ):
-                    baseline["eta"][tuple(row[:4])] = (float(row[4]), int(row[5]))
-                target.execute(
-                    """
-                    INSERT OR REPLACE INTO main.stop_travel_times
-                        (routeid, direction, from_seq, to_seq, avg_seconds, sample_count, source)
-                    SELECT routeid, direction, from_seq, to_seq, avg_seconds, sample_count, 'eta'
-                    FROM old.stop_travel_times
-                    WHERE source = 'eta'
-                      AND routeid IN (SELECT routeid FROM main.routes)
-                    """
-                )
-            if "tdx_fetch_state" in old_tables:
-                for row in target.execute(
-                    "SELECT resource_key, last_checked_at FROM old.tdx_fetch_state "
-                    "WHERE resource_key NOT LIKE 'static:%'"
-                ):
-                    baseline["fetch"][row[0]] = int(row[1])
-                target.execute("DELETE FROM main.tdx_fetch_state WHERE resource_key NOT LIKE 'static:%'")
-                target.execute(
-                    """
-                    INSERT OR REPLACE INTO main.tdx_fetch_state
-                        (resource_key, last_modified, last_status, last_checked_at, last_updated_at)
-                    SELECT resource_key, last_modified, last_status, last_checked_at, last_updated_at
-                    FROM old.tdx_fetch_state
-                    WHERE resource_key NOT LIKE 'static:%'
-                    """
-                )
-            target.execute("COMMIT")
-        except BaseException:
-            if target.in_transaction:
-                target.execute("ROLLBACK")
-            raise
-        finally:
-            target.execute("DETACH DATABASE old")
-    finally:
-        target.close()
-    baseline["copied_eta_rows"] = len(baseline["eta"])
-    return baseline
+    with closing(_connect_plain(target_path)) as db, db:
+        if source_path is not None:
+            db.execute("ATTACH DATABASE ? AS old", (f"{source_path.resolve().as_uri()}?mode=ro",))
+        db.execute("BEGIN IMMEDIATE")
+        # A previously staged target may have been interrupted before the
+        # pointer swap. Its old journal does not describe this activation.
+        _drop_baseline(db)
+        if source_path is None:
+            return 0
+        db.execute("CREATE TABLE main.replica_pending_delta (source_generation TEXT)")
+        db.execute("INSERT INTO main.replica_pending_delta VALUES (?)", (source_generation,))
+        old_tables = {row[0] for row in db.execute("SELECT name FROM old.sqlite_master WHERE type='table'")}
+        copied = 0
+        if "stop_travel_times" in old_tables:
+            db.execute(
+                """
+                CREATE TABLE main.replica_eta_baseline AS
+                SELECT routeid, direction, from_seq, to_seq, avg_seconds, sample_count
+                FROM old.stop_travel_times
+                WHERE source = 'eta' AND routeid IN (SELECT routeid FROM main.routes)
+                """
+            )
+            copied = db.execute(
+                """
+                INSERT OR REPLACE INTO main.stop_travel_times
+                    (routeid, direction, from_seq, to_seq, avg_seconds, sample_count, source)
+                SELECT routeid, direction, from_seq, to_seq, avg_seconds, sample_count, 'eta'
+                FROM main.replica_eta_baseline
+                """
+            ).rowcount
+        if "tdx_fetch_state" in old_tables:
+            db.execute("DELETE FROM main.tdx_fetch_state WHERE resource_key NOT LIKE 'static:%'")
+            db.execute(
+                """
+                INSERT INTO main.tdx_fetch_state
+                    (resource_key, last_modified, last_status, last_checked_at, last_updated_at)
+                SELECT resource_key, last_modified, last_status, last_checked_at, last_updated_at
+                FROM old.tdx_fetch_state WHERE resource_key NOT LIKE 'static:%'
+                """
+            )
+            db.execute(
+                """
+                CREATE TABLE main.replica_fetch_baseline AS
+                SELECT resource_key, last_checked_at FROM main.tdx_fetch_state
+                WHERE resource_key NOT LIKE 'static:%'
+                """
+            )
+        return copied
 
 
-def apply_runtime_delta(source_path: Path, target_path: Path, baseline: dict[str, Any]) -> dict[str, int]:
-    """Apply runtime writes that reached the old generation after the copy."""
-    stats = {"eta_rows": 0, "fetch_rows": 0}
-    eta_baseline: dict[tuple, tuple[float, int]] = baseline.get("eta", {})
-    fetch_baseline: dict[str, int] = baseline.get("fetch", {})
-    source = _connect_plain(source_path)
-    try:
-        eta_rows = source.execute(
-            "SELECT routeid, direction, from_seq, to_seq, avg_seconds, sample_count "
-            "FROM stop_travel_times WHERE source = 'eta'"
-        ).fetchall()
-        fetch_rows = source.execute(
-            "SELECT resource_key, last_modified, last_status, last_checked_at, last_updated_at "
-            "FROM tdx_fetch_state WHERE resource_key NOT LIKE 'static:%'"
-        ).fetchall()
-    finally:
-        source.close()
-
-    deltas = []
-    for row in eta_rows:
-        key = tuple(row[:4])
-        avg, count = float(row[4]), int(row[5])
-        base = eta_baseline.get(key)
-        if base is None:
-            deltas.append((key, avg * count, count))
-            continue
-        base_avg, base_count = base
-        added = count - base_count
-        if added > 0:
-            deltas.append((key, avg * count - base_avg * base_count, added))
-    fetch_updates = [
-        tuple(row)
-        for row in fetch_rows
-        if int(row["last_checked_at"]) > fetch_baseline.get(row["resource_key"], -1)
-    ]
-    if not deltas and not fetch_updates:
+def apply_runtime_delta(
+    source_path: Path | None, target_path: Path, source_generation: str | None,
+) -> dict[str, int] | None:
+    """Apply late writes and consume the journal in one target transaction."""
+    with closing(_connect_plain(target_path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        tables = {row[0] for row in db.execute("SELECT name FROM main.sqlite_master WHERE type='table'")}
+        if "replica_pending_delta" not in tables:
+            return None
+        expected = db.execute("SELECT source_generation FROM main.replica_pending_delta").fetchone()[0]
+        if source_path is None or expected != source_generation:
+            # The previous generation was lost or rejected, e.g. because its
+            # format is obsolete. Never substitute an unrelated local DB.
+            LOGGER.warning("runtime delta source no longer available")
+            _drop_baseline(db)
+            return None
+        db.execute("ATTACH DATABASE ? AS old", (f"{source_path.resolve().as_uri()}?mode=ro",))
+        stats = {"eta_rows": 0, "fetch_rows": 0}
+        if "replica_eta_baseline" in tables:
+            # Subtract the copied sum and count, not the two averages. Combine
+            # only those extra samples with what the new generation learned.
+            stats["eta_rows"] = db.execute(
+                """
+                INSERT INTO main.stop_travel_times
+                    (routeid, direction, from_seq, to_seq, avg_seconds, sample_count, source)
+                SELECT o.routeid, o.direction, o.from_seq, o.to_seq,
+                       (o.avg_seconds * o.sample_count - COALESCE(b.avg_seconds * b.sample_count, 0))
+                           / (o.sample_count - COALESCE(b.sample_count, 0)),
+                       o.sample_count - COALESCE(b.sample_count, 0), 'eta'
+                FROM old.stop_travel_times AS o
+                LEFT JOIN main.replica_eta_baseline AS b USING (routeid, direction, from_seq, to_seq)
+                WHERE o.source = 'eta' AND o.sample_count > COALESCE(b.sample_count, 0)
+                  AND o.routeid IN (SELECT routeid FROM main.routes)
+                ON CONFLICT(routeid, direction, from_seq, to_seq, source) DO UPDATE SET
+                    avg_seconds = (avg_seconds * sample_count + excluded.avg_seconds * excluded.sample_count)
+                                  / (sample_count + excluded.sample_count),
+                    sample_count = sample_count + excluded.sample_count
+                """
+            ).rowcount
+        if "replica_fetch_baseline" in tables:
+            stats["fetch_rows"] = db.execute(
+                """
+                INSERT INTO main.tdx_fetch_state
+                    (resource_key, last_modified, last_status, last_checked_at, last_updated_at)
+                SELECT o.resource_key, o.last_modified, o.last_status, o.last_checked_at, o.last_updated_at
+                FROM old.tdx_fetch_state AS o
+                LEFT JOIN main.replica_fetch_baseline AS b USING (resource_key)
+                WHERE o.resource_key NOT LIKE 'static:%' AND o.last_checked_at > COALESCE(b.last_checked_at, -1)
+                ON CONFLICT(resource_key) DO UPDATE SET
+                    last_modified = excluded.last_modified,
+                    last_status = excluded.last_status,
+                    last_checked_at = excluded.last_checked_at,
+                    last_updated_at = excluded.last_updated_at
+                WHERE excluded.last_checked_at > tdx_fetch_state.last_checked_at
+                """
+            ).rowcount
+        _drop_baseline(db)
         return stats
-
-    target = _connect_plain(target_path)
-    try:
-        target.execute("PRAGMA foreign_keys = ON")
-        with target:
-            existing_routes = {
-                row[0] for row in target.execute("SELECT routeid FROM routes")
-            }
-            for (routeid, direction, from_seq, to_seq), added_sum, added_count in deltas:
-                if routeid not in existing_routes or added_count <= 0:
-                    continue
-                row = target.execute(
-                    "SELECT avg_seconds, sample_count FROM stop_travel_times "
-                    "WHERE routeid = ? AND direction = ? AND from_seq = ? AND to_seq = ? AND source = 'eta'",
-                    (routeid, direction, from_seq, to_seq),
-                ).fetchone()
-                if row is None:
-                    target.execute(
-                        "INSERT INTO stop_travel_times "
-                        "(routeid, direction, from_seq, to_seq, avg_seconds, sample_count, source) "
-                        "VALUES (?, ?, ?, ?, ?, ?, 'eta')",
-                        (routeid, direction, from_seq, to_seq, added_sum / added_count, added_count),
-                    )
-                else:
-                    total = int(row[1]) + added_count
-                    merged = (float(row[0]) * int(row[1]) + added_sum) / total
-                    target.execute(
-                        "UPDATE stop_travel_times SET avg_seconds = ?, sample_count = ? "
-                        "WHERE routeid = ? AND direction = ? AND from_seq = ? AND to_seq = ? AND source = 'eta'",
-                        (merged, total, routeid, direction, from_seq, to_seq),
-                    )
-                stats["eta_rows"] += 1
-            for resource_key, last_modified, last_status, last_checked_at, last_updated_at in fetch_updates:
-                target.execute(
-                    """
-                    INSERT INTO tdx_fetch_state
-                        (resource_key, last_modified, last_status, last_checked_at, last_updated_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(resource_key) DO UPDATE SET
-                        last_modified = excluded.last_modified,
-                        last_status = excluded.last_status,
-                        last_checked_at = excluded.last_checked_at,
-                        last_updated_at = excluded.last_updated_at
-                    WHERE excluded.last_checked_at > tdx_fetch_state.last_checked_at
-                    """,
-                    (resource_key, last_modified, last_status, last_checked_at, last_updated_at),
-                )
-                stats["fetch_rows"] += 1
-    finally:
-        target.close()
-    return stats
 
 
 def verify_database(path: Path, mode: str) -> None:
@@ -404,7 +400,6 @@ class ReplicaSynchronizer:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._etag: str | None = None
-        self._pending_delta: dict[str, Any] | None = None
         self.failures = 0
         self.last_attempt_at: float | None = None
         self.last_success_at: float | None = None
@@ -455,30 +450,7 @@ class ReplicaSynchronizer:
             self._run_lock.release()
 
     def run_pending_delta(self, *, force: bool = False) -> bool:
-        pending = self._pending_delta
-        if pending is None:
-            return False
-        if not force and self._clock() < pending["due_at"]:
-            return False
-        source = Path(pending["source"])
-        target = Path(pending["target"])
-        try:
-            if source.is_file() and target.is_file():
-                stats = apply_runtime_delta(source, target, pending["baseline"])
-                LOGGER.info(
-                    "runtime state delta applied eta_rows=%d fetch_rows=%d",
-                    stats["eta_rows"],
-                    stats["fetch_rows"],
-                )
-        except sqlite3.Error as exc:
-            LOGGER.warning("runtime state delta failed: %s", exc)
-            pending["attempts"] = pending.get("attempts", 0) + 1
-            if pending["attempts"] < 5:
-                pending["due_at"] = self._clock() + 30
-                return False
-        self._pending_delta = None
-        self.store.collect_garbage({self.store.active, self.store.previous})
-        return True
+        return self.store.run_pending_delta(self._clock(), force=force)
 
     def start(self) -> None:
         if self._thread is not None:
@@ -525,16 +497,11 @@ class ReplicaSynchronizer:
             except Exception:  # pragma: no cover - defensive
                 LOGGER.exception("replica sync loop crashed")
             delay = self.next_delay()
-            pending = self._pending_delta
-            if pending is not None:
-                delay = min(delay, max(1.0, pending["due_at"] - self._clock()))
+            due_at = self.store.delta_due_at
+            if due_at is not None:
+                delay = min(delay, max(1.0, due_at - self._clock()))
             self._wake.wait(timeout=delay)
             self._wake.clear()
-            if self._pending_delta is not None:
-                try:
-                    self.run_pending_delta()
-                except Exception:  # pragma: no cover - defensive
-                    LOGGER.exception("runtime delta crashed")
 
     def _sync(self) -> str:
         self.run_pending_delta()
@@ -564,7 +531,7 @@ class ReplicaSynchronizer:
         if generation == self.store.active:
             self._etag = etag
             return "unchanged"
-        if self._pending_delta is not None:
+        if self.store.delta_due_at is not None:
             # Finish carrying over the previous activation's runtime writes first.
             return "deferred"
 
@@ -654,24 +621,19 @@ class ReplicaSynchronizer:
         new_main = store.directory(generation) / "bus.db"
         # Before the first activation, carry over what a former single-server
         # deployment learned in its own bus.db.
-        source = _main_path(store, store.active, None if store.active else Path(self._settings.db_path))
-        baseline = merge_runtime_state(source, new_main)
+        source = store.runtime_source(store.active)
+        copied_eta_rows = merge_runtime_state(source, new_main, source_generation=store.active)
         store.activate(generation)
         self.last_activation_at = self._clock()
         if source is not None:
-            self._pending_delta = {
-                "source": str(source),
-                "target": str(new_main),
-                "baseline": baseline,
-                "due_at": self._clock() + self._config.replica_activation_grace,
-            }
+            store.delta_due_at = self._clock() + self._config.replica_activation_grace
         else:
             store.collect_garbage({store.active, store.previous})
         LOGGER.info(
             "static generation activated generation=%s previous=%s carried_eta_rows=%s",
             generation,
             store.previous,
-            baseline.get("copied_eta_rows", 0),
+            copied_eta_rows,
         )
         if self._on_activate is not None:
             self._on_activate(generation)
