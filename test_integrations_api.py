@@ -27,7 +27,7 @@ from app.config import Settings
 from app.db import get_connection, init_app_db, init_db
 from app.integrations import push as push_module
 from app.integrations.common import install_error_handler
-from app.integrations.devices import FOREGROUND_TRIP_TTL_SECONDS
+from app.integrations.devices import FOREGROUND_TRIP_TTL_SECONDS, register_device_push
 from app.integrations.engine import IntegrationEngine
 from app.integrations.events import ack_events, lease_events
 from app.integrations.reminders import TAIPEI, estimate_for_stop, evaluate_reminders
@@ -587,6 +587,36 @@ class TripRequestTests(IntegrationApiTestBase):
         self.assertEqual(created["push_status"], "skipped:no_push_device")
         self.assertEqual(self.sent_messages, [])
 
+    def test_invalid_push_removes_only_the_registration_that_failed(self) -> None:
+        attempted = []
+
+        def rotate_during_send(settings, access_token, message):
+            attempted.append(message["token"])
+            if len(attempted) == 1:
+                register_device_push(
+                    settings, account_id=self.alice.account_id, device_id=self.alice.device_id,
+                    token="fcm-replacement", platform="android", capabilities={"notifications": True},
+                )
+                return False, "UNREGISTERED", ""
+            return False, "NOT_FOUND", ""
+
+        push_module.SENDER = rotate_during_send
+        self.assertEqual(self.create().json()["push_status"], "failed")
+        self.assertEqual(self.create(dest_stopid="1004").json()["push_status"], "failed")
+        self.assertEqual(attempted, ["fcm-alice", "fcm-replacement"])
+        self.assertEqual(self.create(dest_stopid="1002").json()["push_status"], "skipped:no_push_device")
+
+    def test_non_object_fcm_error_does_not_abort_a_pending_trip_or_clear_its_token(self) -> None:
+        response = Mock(ok=False, status_code=503)
+        response.json.return_value = ["temporarily unavailable"]
+        push_module.SENDER = push_module._http_send
+        with patch.object(push_module.requests, "post", return_value=response):
+            result = self.create()
+        self.assertEqual(result.status_code, 201)
+        self.assertEqual(result.json()["push_status"], "failed")
+        self.assertEqual(push_module.fcm._extract_fcm_error(response), ("", "HTTP 503"))
+        self.assertEqual(len(push_module.device_push_entries(self.settings, account_id=self.alice.account_id)), 1)
+
 
 class ReminderTests(IntegrationApiTestBase):
     def setUp(self) -> None:
@@ -908,6 +938,53 @@ class ReminderTests(IntegrationApiTestBase):
         evaluate_reminders(self.settings, broken, now=now)
         reminder = self.client.get("/api/v1/account/reminders", headers=self.bot(ALICE_DISCORD)).json()["reminders"][0]
         self.assertEqual(reminder["last_status"], "no_realtime")
+
+    def test_push_exception_is_recorded_without_skipping_the_next_account(self) -> None:
+        now = self.at("2026-12-07T08:00:00")
+        self.create(channels=["app"])
+        self.assertEqual(self.client.put(
+            "/api/v1/account/devices/current/push", headers=self.device(self.bob),
+            json={"token": "fcm-bob", "platform": "android"},
+        ).status_code, 200)
+        self.assertEqual(self.client.post(
+            "/api/v1/account/reminders", headers=self.device(self.bob),
+            json={
+                "routeid": "TPE307", "pathid": 0, "stopid": "1002", "threshold_minutes": 5,
+                "schedule": {"weekdays": [1], "start": "07:30", "end": "08:30"}, "channels": ["app"],
+            },
+        ).status_code, 201)
+        attempted = []
+
+        def fail_first(*args, **kwargs):
+            attempted.append(kwargs["account_id"])
+            if len(attempted) == 1:
+                raise RuntimeError("private transport details")
+            return push_module.send_to_devices(*args, **kwargs)
+
+        with patch("app.integrations.reminders.send_to_devices", side_effect=fail_first):
+            result = evaluate_reminders(self.settings, lambda _: self.snapshot(now, 120), now=now)
+            self.assertEqual(result.fired, 2)
+            self.assertEqual(evaluate_reminders(self.settings, lambda _: self.snapshot(now, 90), now=now).fired, 0)
+        self.assertCountEqual(attempted, [self.alice.account_id, self.bob.account_id])
+        self.assertEqual(len(self.sent_messages), 1)
+        with get_connection(self.settings.app_db_path) as connection:
+            errors = dict(connection.execute("SELECT account_id, last_delivery_error FROM arrival_reminders"))
+        self.assertEqual(errors, {attempted[0]: "app: failed", attempted[1]: None})
+
+    def test_sender_exception_does_not_skip_another_device_on_the_same_account(self) -> None:
+        tablet = self._login("discord", ALICE_DISCORD, "alice-tablet")
+        register_device_push(
+            self.settings, account_id=tablet.account_id, device_id=tablet.device_id,
+            token="fcm-tablet", platform="android", capabilities={"notifications": True},
+        )
+        push_module.SENDER = Mock(side_effect=[RuntimeError("transport failed"), (True, "", "")])
+        self.create(channels=["app"])
+        now = self.at("2026-12-07T08:00:00")
+        result = evaluate_reminders(self.settings, lambda _: self.snapshot(now, 120), now=now)
+        self.assertEqual(result.fired, 1)
+        self.assertEqual(push_module.SENDER.call_count, 2)
+        [reminder] = self.client.get("/api/v1/account/reminders", headers=self.bot(ALICE_DISCORD)).json()["reminders"]
+        self.assertIsNone(reminder["last_delivery_error"])
 
     def test_permanent_discord_failure_is_visible_on_the_reminder(self) -> None:
         self.create(schedule={"once_minutes": 30}, channels=["discord"])

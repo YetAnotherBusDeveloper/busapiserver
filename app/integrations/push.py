@@ -153,13 +153,13 @@ def send_to_devices(
     entries = device_push_entries(settings, account_id=account_id, device_ids=device_ids)
     if not entries:
         return PushResult(sent=0, failed=0, skipped_reason="no_push_device")
-    access_token, error = ACCESS_TOKEN_PROVIDER(settings)
+    access_token, _ = ACCESS_TOKEN_PROVIDER(settings)
     if access_token is None:
-        LOGGER.warning("account push skipped: %s", error)
+        LOGGER.warning("account push skipped: FCM access token unavailable")
         return PushResult(sent=0, failed=0, skipped_reason="push_not_configured")
 
     sent = failed = 0
-    invalid: list[int] = []
+    invalid: list[tuple[int, int, str]] = []
     for entry in entries:
         message = build_message(
             settings,
@@ -173,18 +173,25 @@ def send_to_devices(
             collapse_key=collapse_key,
             ttl_seconds=ttl_seconds,
         )
-        ok, code, text = SENDER(settings, access_token, message)
+        try:
+            ok, code, _ = SENDER(settings, access_token, message)
+        except Exception as exc:
+            # Do not expose raw transport errors or stop delivery to other devices.
+            LOGGER.warning("account push failed device=%s error=%s", entry["device_id"], type(exc).__name__)
+            failed += 1
+            continue
         if ok:
             sent += 1
             continue
         failed += 1
-        LOGGER.warning("account push failed device=%s code=%s", entry["device_id"], code or text)
+        LOGGER.warning("account push failed device=%s code=%s", entry["device_id"], code or "unknown")
         if code in {"UNREGISTERED", "NOT_FOUND"}:
-            invalid.append(entry["device_id"])
+            invalid.append((account_id, entry["device_id"], entry["token"]))
     if invalid:
+        # The app may have rotated the token while the FCM request was in flight.
         with get_connection(settings.app_db_path) as connection:
-            connection.execute(
-                f"DELETE FROM account_device_push WHERE device_id IN ({','.join('?' for _ in invalid)})",
+            connection.executemany(
+                "DELETE FROM account_device_push WHERE account_id = ? AND device_id = ? AND token = ?",
                 invalid,
             )
             connection.commit()

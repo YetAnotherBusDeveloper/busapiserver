@@ -104,7 +104,7 @@ App 推播（遠端行程、App 提醒）沿用既有的 `FCM_SERVICE_ACCOUNT_JS
 - 背景工作（primary，預設每 30 秒）將當輪需要的路線合併查詢，沿用即時服務的城市批次與快取。若整條路線只是因部分站牌過舊而標記 `stale`（`stale_reason=stop_age`），仍逐站判斷；更新失敗、快取逾期或原因不明的 `stale` 資料不觸發。本站必須有觀測時間，觀測與倒數基準都不得超過 90 秒。以 `eta_reference_at` 為倒數基準，取最早到站的車輛。
 - 每個時段（每天）最多觸發一次；單次提醒觸發後自動停用，時段結束仍未觸發則送出 `arrival_reminder_expired`。
 - `last_status`：`waiting`、`no_realtime`（無即時資料）、`not_operating`（未發車／末班已過等訊息）、`fired`、`expired`。
-- App 推播類型 `arrival_reminder`，點擊開啟該站的路線頁。
+- App 推播類型 `arrival_reminder`，點擊開啟該站的路線頁。單一裝置或帳號傳送失敗不影響其他收件人；整個帳號都未送達時，`last_delivery_error` 會記錄 `app: failed` 或略過原因。FCM 回報失效時只清除當次傳送使用的綁定，不會刪除裝置剛更新的 token。
 
 ## 測試
 

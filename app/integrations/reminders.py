@@ -47,7 +47,7 @@ from .links import (
     authorized_link,
     detach_discord_reminders,
 )
-from .push import device_push_entries, send_to_devices
+from .push import PushResult, device_push_entries, send_to_devices
 from .transit import app_route_path, describe_stops
 
 LOGGER = get_logger("integrations.reminders")
@@ -619,34 +619,49 @@ def evaluate_reminders(
     if notify:
         notify_new_events()
 
+    # These occurrences are already committed. A failed send must not cost
+    # the rest of the batch its only delivery attempt for this window.
+    delivery_errors = []
     for row, estimate in fired_rows:
         if "app" not in _split_channels(row["channels"]):
             continue
-        details = loads_object(row["details_json"])
-        minutes = max(0, round((estimate.seconds or 0) / 60))
-        title = f"{details.get('route_name') or row['routeid']} 快到了"
-        body = (
-            f"約 {minutes} 分鐘後抵達 {details.get('stop_name') or ''}"
-            if minutes
-            else f"即將進站 {details.get('stop_name') or ''}"
-        )
-        push = send_to_devices(
-            settings,
-            account_id=int(row["account_id"]),
-            device_ids=None,
-            kind="arrival_reminder",
-            title=title,
-            body=body,
-            link_path=details.get("app_link") or app_route_path(row["routeid"], pathid=int(row["pathid"]), stopid=row["stopid"]),
-            data={"reminder_id": row["id"]},
-            collapse_key=f"reminder-{row['id']}",
-            ttl_seconds=_EVENT_TTL_SECONDS,
-        )
+        try:
+            push = _send_app_reminder(settings, row, estimate)
+        except Exception as exc:
+            LOGGER.warning("reminder push failed id=%s error=%s", row["id"], type(exc).__name__)
+            push = PushResult(sent=0, failed=1)
         if push.sent == 0:
-            with get_connection(settings.app_db_path) as connection:
-                connection.execute(
-                    "UPDATE arrival_reminders SET last_delivery_error = ? WHERE id = ?",
-                    (f"app: {push.status}", row["id"]),
-                )
-                connection.commit()
+            delivery_errors.append((f"app: {push.status}", row["id"], now))
+    if delivery_errors:
+        with get_connection(settings.app_db_path) as connection:
+            connection.executemany(
+                "UPDATE arrival_reminders SET last_delivery_error = ? WHERE id = ? AND last_fired_at = ?",
+                delivery_errors,
+            )
+            connection.commit()
     return result
+
+
+def _send_app_reminder(settings: Settings, row: sqlite3.Row, estimate: StopEstimate) -> PushResult:
+    details = loads_object(row["details_json"])
+    minutes = max(0, round((estimate.seconds or 0) / 60))
+    title = f"{details.get('route_name') or row['routeid']} 快到了"
+    body = (
+        f"約 {minutes} 分鐘後抵達 {details.get('stop_name') or ''}"
+        if minutes
+        else f"即將進站 {details.get('stop_name') or ''}"
+    )
+    return send_to_devices(
+        settings,
+        account_id=int(row["account_id"]),
+        device_ids=None,
+        kind="arrival_reminder",
+        title=title,
+        body=body,
+        link_path=details.get("app_link") or app_route_path(
+            row["routeid"], pathid=int(row["pathid"]), stopid=row["stopid"],
+        ),
+        data={"reminder_id": row["id"]},
+        collapse_key=f"reminder-{row['id']}",
+        ttl_seconds=_EVENT_TTL_SECONDS,
+    )
