@@ -2,21 +2,21 @@
 
 from __future__ import annotations
 
-from contextlib import closing
-
 import dataclasses
 import hashlib
-from pathlib import Path
 import sqlite3
 import time
+from contextlib import closing
+from pathlib import Path
 
 import httpx
 
 from app.cluster.config import ClusterConfig
+from app.cluster.snapshots import manifest_etag
 from app.config import get_settings
 from app.db import (
-    get_connection,
     export_download_db,
+    get_connection,
     init_app_db,
     init_city_db,
     init_db,
@@ -142,7 +142,7 @@ class FakePrimaryClient:
         self._token = token
 
     def internal_headers(self) -> dict[str, str]:
-        return {"x-yabus-internal-token": self._token, "x-yabus-forwarded-by": "r1"}
+        return {"x-yabus-internal-token": self._token}
 
     def get_sync(self) -> httpx.Client:
         return self._client
@@ -165,9 +165,10 @@ def publisher_transport(publisher, *, mutate=None) -> httpx.MockTransport:
             manifest = publisher.manifest
             if manifest is None:
                 return httpx.Response(404)
-            if request.headers.get("if-none-match") == publisher.manifest_etag:
-                return httpx.Response(304)
-            return httpx.Response(200, json=manifest, headers={"etag": publisher.manifest_etag})
+            etag = manifest_etag(manifest)
+            if request.headers.get("if-none-match") == etag:
+                return httpx.Response(304, headers={"etag": etag})
+            return httpx.Response(200, json=manifest, headers={"etag": etag})
         prefix = "/internal/v1/static/generations/"
         if path.startswith(prefix):
             generation, _, relative = path[len(prefix):].partition("/")

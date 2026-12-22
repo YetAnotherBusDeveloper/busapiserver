@@ -57,7 +57,7 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 
 ### 推播與公告
 
-- 透過 Firebase Cloud Messaging 推播公告通知
+- 透過 APNs（iOS）與 Firebase Cloud Messaging（Android／Web）推播公告通知
 - 公告可依平台與版本鎖定目標受眾
 - 使用者意見回饋收集，並可選擇性轉發至 Discord Webhook
 
@@ -77,7 +77,7 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 - **資料庫**：SQLite（靜態路線資料庫、應用程式資料庫各自獨立）
 - **主要資料來源**：[TDX 運輸資料流通服務](https://tdx.transportdata.tw/)、新北市政府開放資料（公車即時到站的輔助資料來源）、台中市 eBus GraphQL（台中即時到站備援）
 - **身份驗證**：Discord OAuth2、Google OAuth2 / Google Sign-In（含原生 Android／iOS）
-- **推播**：Firebase Cloud Messaging
+- **推播**：Apple Push Notification service（APNs）、Firebase Cloud Messaging（FCM）
 - **其他**：Cloudflare Tunnel（選用，供無公開 IP 的部署環境使用）
 
 ## 快速開始
@@ -277,8 +277,9 @@ REPLICA_SYNC_INTERVAL=300
 
 - replica 轉送請求時保留 method、路徑、query、body、`Authorization`、Cookie 與其他標頭，並加上 `x-yabus-internal-token`、`x-yabus-forwarded-by`、`X-Forwarded-Host/Proto`（以及原本沒有時的 `CF-Connecting-IP`）。primary 用常數時間比對權杖，通過後還原原始 Host／scheme，並在回應加上 `x-yabus-served-by`。回應的狀態碼、`Set-Cookie`、`Location`（不跟隨 redirect）與其他標頭原樣傳回。
 - 轉送用的 HTTP client 不保存 cookie、不讀取系統 proxy 設定、不跟隨 redirect；body 上限 `PRIMARY_FORWARD_MAX_BODY_BYTES`。
-- 任何節點都會先移除外部請求帶的 `x-yabus-*` 標頭；replica 收到帶 `x-yabus-forwarded-by` 的請求一律回 `508 forwarding_loop_detected`。
-- `/internal/v1/*` 只在 primary、且帶正確內部權杖時存在，其餘情況回 404。
+- 任何節點都會移除外部請求帶的 `x-yabus-*` 標頭，僅保留 Bot API 的 `X-YABus-Service-Token` 和 `X-YABus-Discord-User`。這兩個標頭由整合 API 驗證，不能用來存取內部 API。replica 收到帶 `x-yabus-forwarded-by` 的請求一律回 `508 forwarding_loop_detected`。
+- replica 在分類前拒絕 `.`、`..` 路徑段與不明確的編碼，轉送時只使用已驗證的路徑。`/internal/v1/*` 只接受帶正確內部權杖、且**不帶** `x-yabus-forwarded-by` 的節點請求。轉送的使用者請求即使被中間的 proxy 改寫，也沒有內部 API 權限。
+- MCP 限流依連線來源 IP 計算。replica 將 ASGI 的來源位址放在 `x-yabus-client-ip`，primary 只接受已驗證的 replica 所轉送的位址，不以使用者傳入的 IP 標頭分桶。若前方另有反向代理，請只信任實際的代理位址。
 
 ### 哪些請求會轉送給 primary
 
@@ -300,6 +301,9 @@ REPLICA_SYNC_INTERVAL=300
 
 ### 靜態資料同步
 
+- 發佈前必須具備主資料庫、下載資料庫及 `TDX_CITIES` 中每個縣市的檔案與版本；缺少時保留上一版快照。`BUS_DOWNLOAD_DB_PATH` 可自訂檔名，快照內一律使用 `downloads/bus.db`。
+- `route_uids` 和 `route_subroutes` 是伺服器端的別名對照表。只變更別名也會發佈新 generation、刷新 replica 的別名快取，不會因此遞增用戶端的資料庫版本。
+- 啟用時，replica 把差量基準和本機資料一起寫入新 generation 的主資料庫。若在 `REPLICA_ACTIVATION_GRACE` 期間重啟，會在載入時離線補算；合併與清除基準是同一筆交易，避免漏算或重複計入。舊格式或缺少格式的快照不會當成資料來源。
 - primary 照舊執行每週 TDX 同步與版本計算。設定 `PRIMARY_INTERNAL_TOKEN` 後，排程執行緒會在啟動對帳後、每次同步後、以及每分鐘檢查一次，以 **SQLite 線上備份 API**（包含尚未 checkpoint 的 WAL 內容；不會直接複製正在使用的資料庫檔）建立快照：主資料庫、下載資料庫、各縣市資料庫為同一個 generation。備份出來的檔案只當暫存：會先刪除該檔案靜態 schema 沒定義的所有資料表／view／trigger（例如舊版部署留在 `bus.db` 的帳號資料表），再以 `VACUUM INTO` 重建成新檔，讓已刪除的資料（包括啟動遷移時 `DROP` 掉的舊帳號資料殘留在釋放頁中的內容）不會跟著分發到 replica。複本的 `database_versions` 與每個檔案的內容雜湊都會再驗證一次，附上 SHA-256 與大小寫入 manifest，原子地發佈（保留目前與前一個 generation）。快照與同步跑在同一條執行緒上，不會交錯。
 - replica 每 `REPLICA_SYNC_INTERVAL` 秒（±10% 抖動）以 ETag 檢查 manifest；有新 generation 時先檢查磁碟空間，串流下載到暫存目錄並驗證大小、SHA-256、`PRAGMA integrity_check`（`REPLICA_SYNC_INTEGRITY_CHECK=quick` 可改 quick_check）、版本與 manifest 一致，接著把節點本地執行狀態併入，最後**切換新連線使用的路徑**完成啟用：每個 generation 放在獨立目錄，不會把檔案改名蓋過仍有連線或 `-wal`／`-shm` 的資料庫，正在進行的請求在舊 generation 上完成。`active.json` 記錄目前與前一個（last-known-good）generation，重啟後不需 primary 即可繼續服務。
 - 失敗時保留目前的 generation，以指數退避加 full jitter（`REPLICA_SYNC_RETRY_BASE`～`REPLICA_SYNC_RETRY_MAX`）重試；同一節點的同步不會重疊。replica 從不自行計算或遞增版本；若 primary 發佈較低的版本（例如從備份還原）會記錄警告並跟隨 primary。
@@ -315,6 +319,7 @@ REPLICA_SYNC_INTERVAL=300
 
 ### 健康檢查與 Cloudflare Tunnel watchdog
 
+- API 曾就緒後，若連線持續被拒或逾時達 `SUPERVISOR_HANG_TIMEOUT`，即使程序仍存活也會重啟；仍能回應 HTTP 503 時只撤下 connector。connector 執行檔無法啟動時會退避重試，不會連帶關閉健康的 API。`tunnel.connector_start_error` 只回報錯誤類型，成功後清除。
 - `GET /health/live`：程序存活。`GET /health/ready`：啟動完成且有可用的靜態資料（replica 必須已啟用 generation）時回 200，否則 503。primary 停機**不會**讓 replica 變成未就緒。兩者不受速率限制、不記錄分析，成功時也不寫應用程式的請求日誌。
 - 多節點建議改用獨立於 API 程序之外的 supervisor 啟動，而不是 `app/main.py` 內建的 pycloudflared：
 
@@ -341,7 +346,7 @@ python -m app.supervisor -- uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 - 速率限制與即時資料快取是各節點各自的記憶體狀態：N 個節點時，單一用戶端可用的總額度約為 N 倍，TDX 即時請求量也約為 N 倍，請依 TDX 點數預算決定節點數。
 - primary 是單點：primary 停機期間無法登入、同步收藏、送出回饋或使用個人 MCP（公開功能不受影響）。
-- 既有行為未變更：primary 的每週靜態同步仍以改名方式替換 `bus.db`，且不會保留 primary 自己學到的 `source='eta'` 旅行時間（replica 會保留自己的）；MCP guard 的速率限制以連線 IP 計算。
+- 既有行為未變更：primary 的每週靜態同步仍以改名方式替換 `bus.db`，且不會保留 primary 自己學到的 `source='eta'` 旅行時間（replica 會保留自己的）。
 - replica 的 `/api/v1/admin/eta-observations` 需要 primary 可連線才能驗證管理員。
 
 ## YaBus 宣傳首頁
@@ -432,14 +437,26 @@ FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣�
 | `GOOGLE_OAUTH_CLIENT_ID` | Google OAuth Web Client ID | — |
 | `GOOGLE_OAUTH_CLIENT_SECRET` | Google OAuth Web Client Secret | — |
 | `GOOGLE_NATIVE_OAUTH_CLIENT_IDS` | 逗號分隔，Android／iOS 原生 Google Sign-In 允許的 ID token `aud` | *(空)* |
+| `APPLE_SIGN_IN_CLIENT_IDS` | 逗號分隔，Sign in with Apple 允許的 identity token `aud`（App 的 Bundle ID） | `tw.avianjay.taiwanbus.flutter` |
+| `APPLE_TEAM_ID` | Apple Developer Team ID | *(未設定)* |
+| `APPLE_SIGN_IN_KEY_ID` | Sign in with Apple 金鑰（.p8）的 Key ID | *(未設定)* |
+| `APPLE_SIGN_IN_PRIVATE_KEY` | .p8 金鑰內容（單行時可用 `\n` 表示換行） | *(未設定)* |
+| `APPLE_SIGN_IN_PRIVATE_KEY_PATH` | .p8 金鑰檔路徑，`APPLE_SIGN_IN_PRIVATE_KEY` 未設定時使用 | *(未設定)* |
 | `APP_PUBLIC_BASE_URL` | App／Web 前端的對外網址 | `https://busapp.avianjay.sbs` |
 
 `GOOGLE_OAUTH_CLIENT_ID` 也會被接受為原生 Google ID token 的合法 audience，方便 App 以 Web Client ID 作為 `serverClientId` 使用。
 
-### 推播通知（Firebase Cloud Messaging）
+### 公告推播（APNs／FCM）
+
+iOS 由伺服器直接連線至 APNs。若 Apple Developer 的同一把金鑰已開啟 Sign in with Apple 與 APNs，沿用 `APPLE_TEAM_ID`、`APPLE_SIGN_IN_KEY_ID` 和 `APPLE_SIGN_IN_PRIVATE_KEY` 或 `APPLE_SIGN_IN_PRIVATE_KEY_PATH` 即可。兩種服務各自簽發不同的 JWT。不要把 .p8 放入 App，也不需要上傳給 Firebase。
+
+在 Apple Developer 確認 App ID 已開啟 Push Notifications、更新簽署描述檔，並確認金鑰授權涵蓋要使用的環境與 Bundle ID。部署時更新 `requirements.txt` 相依套件後重啟服務。`GET /api/v1/push/public-config` 的 `apns_enabled` 只表示伺服器設定齊全，不代表 Apple 已接受金鑰。
+
+App 允許通知後會上傳 APNs 裝置 token 與環境。建立公告時開啟推播，目標填 `ios` 或留空（所有平台）。Android／Web 仍走 FCM；兩者可獨立設定。`/api/v1/auth/apple-notifications` 是 Apple 帳號事件回呼，與裝置推播無關。
 
 | 變數 | 說明 | 預設值 |
 | --- | --- | --- |
+| `APNS_TOPIC` | iOS 主程式 Bundle ID；設為空字串可停用 APNs，不影響登入 | `tw.avianjay.taiwanbus.flutter` |
 | `FCM_PROJECT_ID` | Firebase 專案 ID | `yabus-111c1` |
 | `FCM_SERVICE_ACCOUNT_JSON` | FCM 服務帳戶 JSON 內容（伺服器端發送推播用） | — |
 | `FCM_SERVICE_ACCOUNT_JSON_PATH` | FCM 服務帳戶 JSON 檔案路徑（與上者擇一） | — |
@@ -692,8 +709,9 @@ TDX 的台中 ETA 曾在 2026-11/12 整整空白約 25 小時，所有台中路�
 
 | Method | Path | 說明 |
 | --- | --- | --- |
-| GET | `/api/v1/push/public-config` | 取得公開的 FCM Web 設定 |
-| POST | `/api/v1/push/fcm-token` | 註冊裝置的 FCM token |
+| GET | `/api/v1/push/public-config` | 取得 `apns_enabled`、`fcm_enabled` 與公開的 FCM Web 設定 |
+| POST | `/api/v1/push/apns-token` | 註冊 iOS 裝置：`token`（十六進位）、`environment`（`sandbox` 或 `production`） |
+| POST | `/api/v1/push/fcm-token` | 註冊 Android／Web 的 FCM token |
 
 </details>
 
@@ -941,6 +959,24 @@ Bundle ID: tw.avianjay.taiwanbus.flutter
 
 Android／iOS 的 OAuth client 不需要設定 Authorized redirect URI。Android client ID 也不需要寫進 Dart 程式碼，Google Cloud 會依 package name 與 SHA 指紋自動比對。
 
+### Sign in with Apple
+
+App Store 版的 iOS App 提供 Sign in with Apple。App 以原生介面取得 identity token 後呼叫 `POST /api/v1/auth/apple-native`（登入）或 `POST /api/v1/auth/link/apple`（連結到目前帳號），伺服器以 Apple 公鑰驗證 token 與 nonce。
+
+只驗證登入不需要金鑰。若設定了 `APPLE_TEAM_ID`、`APPLE_SIGN_IN_KEY_ID` 與 .p8 金鑰，伺服器會用授權碼換取 refresh token，並在帳號刪除時向 Apple 撤銷，符合 App Store 審查指南 5.1.1(v)。.p8 金鑰絕對不能放進 repo。
+
+在 Apple Developer 的 App ID → Sign in with Apple → Configure，將 Server-to-Server Notification Endpoint 設為：
+
+```text
+https://bus.avianjay.sbs/api/v1/auth/apple-notifications
+```
+
+使用者在 iPhone 設定中停止讓 App 使用 Apple ID（`consent-revoked`）時，該帳號所有裝置會被登出，但 Apple ID 仍保持連結；刪除 Apple ID（`account-delete`）時會移除這個登入方式，若帳號已沒有其他登入方式則整個帳號一併刪除。
+
+### 刪除帳號
+
+`DELETE /api/v1/auth/account` 會刪除目前登入的帳號與所有屬於它的資料（同步資料、意見回饋、裝置、AI 收藏授權等）。App 的帳號頁面與網頁版 `/account` 都有刪除按鈕。
+
 ### Redirect 白名單
 
 API 伺服器只接受導向以下位址：
@@ -1102,9 +1138,11 @@ App 的「設定」中有一個帳號頁面，可用來：
 ```text
 使用 Discord 登入
 使用 Google 登入
-將 Discord 或 Google 連結到目前的裝置帳號
+使用 Apple 登入（App Store 版 iOS）
+將 Discord、Google 或 Apple 連結到目前的裝置帳號
 重新整理已連結的登入方式狀態
 只登出目前這台裝置
+永久刪除帳號
 ```
 
 ## 資料同步與版本控制
@@ -1151,4 +1189,4 @@ python -m pytest --ignore=test_tdx_metro.py --ignore=test_tdx_tra_station_of_lin
 - 新北市政府資料開放平台
 - FastAPI
 - Discord、Google（OAuth 提供者）
-- Firebase Cloud Messaging
+- Apple Push Notification service、Firebase Cloud Messaging

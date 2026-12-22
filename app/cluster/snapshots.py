@@ -19,12 +19,12 @@ Layout under ``<CLUSTER_DATA_DIR>/snapshots``::
     current.json              {"generation": ..., "previous": ...}
     <generation>/manifest.json
     <generation>/bus.db                     (main)
-    <generation>/downloads/<download name>  (download)
+    <generation>/downloads/bus.db           (download)
     <generation>/downloads/<city>.db        (cities)
 
-The generation id is derived from the published versions, so every replica
-that activates a generation serves exactly the versions the primary publishes.
-Replicas never compute or bump versions themselves.
+The generation id includes both published versions and the server-only
+route aliases. Changing an alias updates replicas without forcing mobile
+clients to download unchanged files. Replicas never compute or bump versions.
 """
 
 from __future__ import annotations
@@ -32,14 +32,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
 import threading
 import time
 import uuid
-from typing import Any, Callable
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 from app.db import (
     CITY_SCHEMA_SQL,
@@ -63,6 +64,8 @@ GENERATION_PATTERN = re.compile(r"^[0-9a-f]{24}$")
 # Logical database names: "main", "download" or a city name.
 NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 FILE_PATTERN = re.compile(r"^(?:bus\.db|downloads/[A-Za-z][A-Za-z0-9_-]{0,63}\.db)$")
+_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_ALIAS_TABLES = ("route_uids", "route_subroutes")
 _HASH_CHUNK = 1024 * 1024
 
 
@@ -98,11 +101,16 @@ def read_published_versions(main_db_path: Path) -> dict[str, dict[str, Any]]:
     }
 
 
-def generation_id(entries: list[tuple[str, int, str]]) -> str:
+def generation_id(entries: list[tuple[str, int, str]], alias_hash: str) -> str:
     # The format is part of the id, so a layout change always yields a new
     # generation that replicas download, never a reused directory.
-    canonical = json.dumps([MANIFEST_FORMAT, sorted(entries)], separators=(",", ":"))
+    canonical = json.dumps([MANIFEST_FORMAT, sorted(entries), alias_hash], separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
+def manifest_etag(manifest: dict[str, Any]) -> str:
+    """Always compute a validator from the exact manifest being served."""
+    return f'"{manifest["generation"]}"'
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -124,8 +132,61 @@ def read_json(path: Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _current_format(manifest: dict[str, Any] | None) -> bool:
-    return bool(manifest) and manifest.get("format") == MANIFEST_FORMAT
+def validate_snapshot_manifest(payload: Any) -> dict[str, Any]:
+    """One wire and disk contract for publisher, replica and restart fallback."""
+    if not isinstance(payload, dict):
+        raise SnapshotError("invalid_manifest", "manifest is not an object")
+    version = payload.get("format")
+    if type(version) is not int or version != MANIFEST_FORMAT:
+        raise SnapshotError("invalid_manifest", "unsupported snapshot format")
+    generation = payload.get("generation")
+    if not isinstance(generation, str) or not GENERATION_PATTERN.fullmatch(generation):
+        raise SnapshotError("invalid_manifest", "invalid generation id")
+    files = payload.get("files")
+    if not isinstance(files, list) or not files:
+        raise SnapshotError("invalid_manifest", "manifest lists no files")
+    seen_names: set[str] = set()
+    seen_files: set[str] = set()
+    for item in files:
+        if not isinstance(item, dict):
+            raise SnapshotError("invalid_manifest", "invalid file entry")
+        name = item.get("name")
+        relative = item.get("file")
+        if not isinstance(name, str) or not NAME_PATTERN.fullmatch(name):
+            raise SnapshotError("invalid_manifest", "invalid database name")
+        # FILE_PATTERN admits only bus.db and downloads/<name>.db: no "..",
+        # no absolute paths, no separators beyond the one fixed directory.
+        if not isinstance(relative, str) or not FILE_PATTERN.fullmatch(relative):
+            raise SnapshotError("invalid_manifest", "invalid file path")
+        if (name == "main") != (relative == "bus.db"):
+            raise SnapshotError("invalid_manifest", "main database must be bus.db")
+        if name not in ("main", "download") and relative != f"downloads/{name}.db":
+            raise SnapshotError("invalid_manifest", "city database filename does not match name")
+        if not isinstance(item.get("sha256"), str) or not _SHA256_PATTERN.fullmatch(item["sha256"]):
+            raise SnapshotError("invalid_manifest", "invalid sha256")
+        for key in ("size", "version", "updated_at"):
+            if not isinstance(item.get(key), int) or isinstance(item.get(key), bool) or item[key] < 0:
+                raise SnapshotError("invalid_manifest", f"invalid {key}")
+        if not isinstance(item.get("content_hash"), str):
+            raise SnapshotError("invalid_manifest", "invalid content_hash")
+        if name in seen_names or relative.lower() in seen_files:
+            raise SnapshotError("invalid_manifest", "duplicate entry")
+        seen_names.add(name)
+        seen_files.add(relative.lower())
+    if not {"main", "download"} <= seen_names:
+        raise SnapshotError("invalid_manifest", "missing main or download database")
+    return payload
+
+
+def read_generation_manifest(root: Path, generation: str | None) -> dict[str, Any] | None:
+    """Never follow unchecked identifiers or trust an old on-disk manifest."""
+    if not isinstance(generation, str) or not GENERATION_PATTERN.fullmatch(generation):
+        return None
+    try:
+        manifest = validate_snapshot_manifest(read_json(root / generation / "manifest.json"))
+    except SnapshotError:
+        return None
+    return manifest if manifest["generation"] == generation else None
 
 
 def backup_database(source: Path, target: Path) -> None:
@@ -243,7 +304,6 @@ class SnapshotPublisher:
         self._clock = clock
         self._lock = threading.Lock()
         self._manifest: dict[str, Any] | None = None
-        self._manifest_etag: str | None = None
         self.last_error: str | None = None
         self.last_built_at: float | None = None
         self._load_current()
@@ -252,10 +312,6 @@ class SnapshotPublisher:
     @property
     def manifest(self) -> dict[str, Any] | None:
         return self._manifest
-
-    @property
-    def manifest_etag(self) -> str | None:
-        return self._manifest_etag
 
     @property
     def current_generation(self) -> str | None:
@@ -267,46 +323,44 @@ class SnapshotPublisher:
         if not GENERATION_PATTERN.fullmatch(generation) or not FILE_PATTERN.fullmatch(relative):
             return None
         pointer = read_json(self._dir / "current.json") or {}
-        if generation not in {pointer.get("generation"), pointer.get("previous")}:
+        if generation not in (pointer.get("generation"), pointer.get("previous")):
             return None
-        manifest = read_json(self._dir / generation / "manifest.json")
-        if not _current_format(manifest) or relative not in {item["file"] for item in manifest.get("files", [])}:
+        manifest = read_generation_manifest(self._dir, generation)
+        if not manifest or relative not in {item["file"] for item in manifest["files"]}:
             return None
         path = self._dir / generation / relative
         return path if path.is_file() else None
 
-    def _publish(self, manifest: dict[str, Any]) -> None:
-        self._manifest = manifest
-        self._manifest_etag = f'"{manifest["generation"]}"'
-
     def _load_current(self) -> None:
-        pointer = read_json(self._dir / "current.json")
-        if not pointer:
-            return
-        generation = pointer.get("generation")
-        if not isinstance(generation, str) or not GENERATION_PATTERN.fullmatch(generation):
-            return
-        manifest = read_json(self._dir / generation / "manifest.json")
-        if _current_format(manifest) and manifest.get("generation") == generation:
-            self._publish(manifest)
+        pointer = read_json(self._dir / "current.json") or {}
+        self._manifest = read_generation_manifest(self._dir, pointer.get("generation"))
 
     # -- building --------------------------------------------------------------
     def _targets(self, versions: dict[str, dict[str, Any]]):
         settings = self._settings
-        targets: list[tuple[str, Path, str, tuple[str, ...]]] = []
-        if "main" in versions and Path(settings.db_path).exists():
-            targets.append(("main", Path(settings.db_path), "bus.db", MAIN_VERSION_TABLES))
-        download_path = Path(settings.download_db_path)
-        if "download" in versions and download_path.exists():
-            targets.append(
-                ("download", download_path, f"downloads/{download_path.name}", DOWNLOAD_VERSION_TABLES)
-            )
-        for name in sorted(versions):
-            if name in ("main", "download") or not NAME_PATTERN.fullmatch(name):
+        # Wire paths are independent of the operator's local filenames.
+        targets = [
+            ("main", Path(settings.db_path), "bus.db", MAIN_VERSION_TABLES),
+            ("download", Path(settings.download_db_path), "downloads/bus.db", DOWNLOAD_VERSION_TABLES),
+        ]
+        required = set(settings.tdx_cities)
+        for name in sorted(required | (versions.keys() - {"main", "download"})):
+            if not NAME_PATTERN.fullmatch(name) or name.lower() in ("main", "download", "bus"):
+                if name in required:
+                    raise SnapshotError("invalid_city", "invalid or reserved city name")
                 continue
             city_path = Path(settings.city_db_path(name))
-            if city_path.exists():
+            if name in required or city_path.is_file():
                 targets.append((name, city_path, f"downloads/{name}.db", CITY_VERSION_TABLES))
+        # A transient missing file/version must not shrink a generation. Check
+        # before reusing a cached build, and before SQLite can open any file.
+        seen = set()
+        for name, path, relative, _ in targets:
+            if name not in versions or not path.is_file():
+                raise SnapshotError("incomplete_snapshot", f"missing file or version for {name}")
+            if relative.lower() in seen:
+                raise SnapshotError("invalid_city", "duplicate snapshot file")
+            seen.add(relative.lower())
         return targets
 
     def ensure_current(self) -> str | None:
@@ -332,21 +386,22 @@ class SnapshotPublisher:
         if not main_path.exists():
             return None
         versions = read_published_versions(main_path)
-        targets = self._targets(versions)
-        if not any(name == "main" for name, *_ in targets):
+        if "main" not in versions:
             return None
+        targets = self._targets(versions)
         entries = [(name, versions[name]["version"], versions[name]["content_hash"]) for name, *_ in targets]
-        generation = generation_id(entries)
+        alias_hash = hash_tables(main_path, _ALIAS_TABLES)
+        generation = generation_id(entries, alias_hash)
         if self.current_generation == generation:
             return generation
 
-        existing = read_json(self._dir / generation / "manifest.json")
-        if _current_format(existing) and existing.get("generation") == generation:
+        existing = read_generation_manifest(self._dir, generation)
+        if existing:
             self._activate(generation, existing)
             return generation
 
         try:
-            manifest = self._build(generation, versions, targets)
+            manifest = self._build(generation, versions, targets, alias_hash)
         except SnapshotError as exc:
             if exc.code == "content_mismatch" and allow_reconcile and self._exact_reconcile:
                 # The stored hash was stale (versions were trusted from file
@@ -359,7 +414,7 @@ class SnapshotPublisher:
         self._activate(generation, manifest)
         return generation
 
-    def _build(self, generation, versions, targets) -> dict[str, Any]:
+    def _build(self, generation, versions, targets, alias_hash) -> dict[str, Any]:
         started = time.perf_counter()
         self._dir.mkdir(parents=True, exist_ok=True)
         build_dir = self._dir / f".build-{generation}-{uuid.uuid4().hex[:8]}"
@@ -379,6 +434,8 @@ class SnapshotPublisher:
                     )
 
             # The copied main database carries the authoritative versions.
+            if hash_tables(build_dir / "bus.db", _ALIAS_TABLES) != alias_hash:
+                raise SnapshotError("aliases_changed", "route aliases changed during snapshot")
             copied_versions = read_published_versions(build_dir / "bus.db")
             for name, *_ in targets:
                 expected = versions[name]
@@ -415,6 +472,7 @@ class SnapshotPublisher:
                 "primary_node_id": self._node_id,
                 "files": files,
             }
+            validate_snapshot_manifest(manifest)
             atomic_write_json(build_dir / "manifest.json", manifest)
             final_dir = self._dir / generation
             if final_dir.exists():
@@ -437,13 +495,13 @@ class SnapshotPublisher:
         previous = pointer.get("generation")
         if previous == generation:
             previous = pointer.get("previous")
-        if previous and not _current_format(read_json(self._dir / previous / "manifest.json")):
+        if previous and not read_generation_manifest(self._dir, previous):
             previous = None  # an unsanitized generation is never kept as fallback
         atomic_write_json(
             self._dir / "current.json",
             {"generation": generation, "previous": previous, "published_at": int(self._clock())},
         )
-        self._publish(manifest)
+        self._manifest = manifest
         LOGGER.info("static snapshot published generation=%s previous=%s", generation, previous)
         self._collect_garbage({generation, previous})
 

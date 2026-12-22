@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app.auth_service import authenticate_token
+from app.cluster.snapshots import manifest_etag
 from app.rate_limit import enforce_rate_limit
 
 router = APIRouter()
@@ -92,10 +93,10 @@ async def internal_static_manifest(request: Request, runtime=Depends(require_int
     manifest = publisher.manifest if publisher is not None else None
     if manifest is None:
         raise HTTPException(status_code=404, detail="No static snapshot published yet.")
-    etag = publisher.manifest_etag
-    if etag and request.headers.get("if-none-match") == etag:
+    etag = manifest_etag(manifest)
+    if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers={"ETag": etag})
-    return JSONResponse(manifest, headers={"ETag": etag or "", "Cache-Control": "no-store"})
+    return JSONResponse(manifest, headers={"ETag": etag, "Cache-Control": "no-store"})
 
 
 @router.get(

@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 import hashlib
 import json
 import shutil
-
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
+
+import httpx
 
 from app.cluster.replica_sync import (
     GenerationStore,
@@ -20,7 +23,12 @@ from app.cluster.replica_sync import (
     SyncError,
     validate_manifest,
 )
-from app.cluster.snapshots import SnapshotPublisher, backup_database, read_published_versions
+from app.cluster.snapshots import (
+    SnapshotError,
+    SnapshotPublisher,
+    backup_database,
+    read_published_versions,
+)
 from app.db import (
     APP_SCHEMA_SQL,
     APP_TABLES,
@@ -34,6 +42,7 @@ from app.db import (
     resolve_db_path,
     set_db_path_overrides,
 )
+from app.route_aliases import get_route_alias_index, reset_route_alias_cache
 from cluster_test_utils import (
     FakePrimaryClient,
     make_settings,
@@ -58,6 +67,7 @@ class ClusterSyncTestCase(unittest.TestCase):
 
     def tearDown(self) -> None:
         set_db_path_overrides(None)
+        reset_route_alias_cache()
         for client in self.clients:
             client.close()
         self._tmp.cleanup()
@@ -79,6 +89,72 @@ class ClusterSyncTestCase(unittest.TestCase):
 
 
 class SnapshotPublisherTests(ClusterSyncTestCase):
+    def test_missing_required_files_or_versions_keep_the_published_generation(self) -> None:
+        good = self.publisher.ensure_current()
+        self.bump_primary()
+        settings = self.primary_settings
+        for path in (settings.city_db_path("Taipei"), settings.download_db_path):
+            with self.subTest(missing=path.name):
+                moved = path.rename(path.with_suffix(".away"))
+                try:
+                    with self.assertRaises(SnapshotError):
+                        self.publisher.ensure_current()
+                    self.assertEqual(self.publisher.current_generation, good)
+                    self.assertIsNotNone(self.publisher.generation_file(good, "downloads/Taipei.db"))
+                    self.assertFalse(path.exists())  # not recreated as an empty DB
+                finally:
+                    moved.rename(path)
+        with get_connection(settings.db_path) as connection, connection:
+            connection.execute("DELETE FROM database_versions WHERE name = 'Taipei'")
+        with self.assertRaises(SnapshotError):
+            self.publisher.ensure_current()
+        self.assertEqual(self.publisher.current_generation, good)
+        self.bump_primary()
+        self.assertNotEqual(self.publisher.ensure_current(), good)
+        self.assertIsNone(self.publisher.last_error)
+
+    def test_custom_download_basename_is_not_a_wire_path(self) -> None:
+        download = self.primary_settings.download_db_path
+        for index, name in enumerate(("bus.v2.db", "123.db", "a" * 65 + ".db", "custom-db.db")):
+            with self.subTest(name=name):
+                custom = download.with_name(name)
+                shutil.copyfile(download, custom)
+                publisher = SnapshotPublisher(
+                    replace(self.primary_settings, download_db_path=custom),
+                    self.root / f"snapshots-{index}", node_id="p1",
+                )
+                generation = publisher.ensure_current()
+                manifest = validate_manifest(publisher.manifest)
+                item = next(item for item in manifest["files"] if item["name"] == "download")
+                self.assertEqual(item["file"], "downloads/bus.db")
+                self.assertTrue(publisher.generation_file(generation, item["file"]).is_file())
+
+    def test_alias_only_changes_reach_replicas_without_bumping_client_versions(self) -> None:
+        path = self.primary_settings.db_path
+        with get_connection(path) as connection, connection:
+            connection.execute("INSERT INTO route_uids VALUES ('OLD', 0, 'TPE100')")
+        first = self.publisher.ensure_current()
+        sync = self.make_sync()
+        sync.sync_once()
+        version = self.replica_version()
+        old_index = get_route_alias_index(self.replica_settings)
+        self.assertEqual(old_index.route_uid_for("TPE100"), "OLD")
+        with get_connection(path) as connection, connection:
+            connection.execute("UPDATE route_uids SET route_uid = 'NEW'")
+        second = self.publisher.ensure_current()
+        self.assertNotEqual(first, second)
+        self.assertEqual(sync.sync_once(), "activated")
+        self.assertEqual(self.replica_version(), version)
+        self.assertEqual(get_route_alias_index(self.replica_settings).route_uid_for("TPE100"), "NEW")
+        with get_connection(path) as connection, connection:
+            connection.execute("INSERT INTO route_subroutes VALUES ('SUB', 'TPE100', 0)")
+        third = self.publisher.ensure_current()
+        self.assertNotEqual(second, third)
+        sync.run_pending_delta(force=True)
+        self.assertEqual(sync.sync_once(), "activated")
+        self.assertEqual(self.replica_version(), version)
+        self.assertEqual(get_route_alias_index(self.replica_settings).canonical("SUB"), "TPE100")
+
     def test_snapshot_matches_published_versions_and_hashes(self) -> None:
         generation = self.publisher.ensure_current()
         manifest = self.publisher.manifest
@@ -256,6 +332,102 @@ class ReplicaSyncTests(ClusterSyncTestCase):
         super().setUp()
         self.publisher.ensure_current()
 
+    def test_mismatched_etag_does_not_pin_an_old_generation(self) -> None:
+        sync = self.make_sync()
+        self.assertEqual(sync.sync_once(), "activated")
+        old = self.publisher.manifest
+        self.bump_primary()
+        new = self.publisher.ensure_current()
+        with mock.patch.object(
+            sync._client, "sync_request",
+            return_value=httpx.Response(200, json=old, headers={"etag": f'"{new}"'}),
+        ):
+            self.assertEqual(sync.sync_once(), "unchanged")
+        self.assertEqual(sync.sync_once(), "activated")
+        self.assertEqual(sync.store.active, new)
+        with mock.patch.object(sync._client, "sync_request", wraps=sync._client.sync_request) as request:
+            self.assertEqual(sync.sync_once(), "unchanged")
+            self.assertEqual(request.call_args.kwargs["headers"]["If-None-Match"], f'"{new}"')
+
+    def test_remote_manifest_requires_the_sanitized_format_before_reuse(self) -> None:
+        sync = self.make_sync()
+        sync.sync_once()
+        active = sync.store.active
+        self.bump_primary()
+        self.publisher.ensure_current()
+        for version in (1, None, "2", True, 2.0, 3):
+            payload = dict(self.publisher.manifest)
+            if version is None:
+                del payload["format"]
+            else:
+                payload["format"] = version
+            with self.subTest(format=version), mock.patch.object(
+                sync._client, "sync_request", return_value=httpx.Response(200, json=payload)
+            ):
+                with self.assertRaises(SyncError) as error:
+                    sync.sync_once()
+                self.assertEqual(error.exception.code, "invalid_manifest")
+                self.assertEqual(sync.store.active, active)
+                self.assertFalse(sync.store.directory(payload["generation"]).exists())
+
+    def test_restart_discards_legacy_previous(self) -> None:
+        self._assert_restart_ignores_legacy(corrupt_active=False)
+
+    def test_restart_falls_back_when_active_lacks_format(self) -> None:
+        self._assert_restart_ignores_legacy(corrupt_active=True)
+
+    def _assert_restart_ignores_legacy(self, *, corrupt_active: bool) -> None:
+        sync = self.make_sync()
+        sync.sync_once()
+        first = sync.store.active
+        self.bump_primary()
+        self.publisher.ensure_current()
+        sync.sync_once()
+        sync.run_pending_delta(force=True)
+        second = sync.store.active
+        pointer = sync.store.root / "active.json"
+        bad, good = (second, first) if corrupt_active else (first, second)
+        bad_path = sync.store.directory(bad) / "manifest.json"
+        manifest = json.loads(bad_path.read_text(encoding="utf-8"))
+        if corrupt_active:
+            del manifest["format"]
+        else:
+            manifest["format"] = 1
+        bad_path.write_text(json.dumps(manifest), encoding="utf-8")
+        set_db_path_overrides(None)
+        store = GenerationStore(self.replica_settings, self.config.generations_dir)
+        self.assertFalse(store.is_complete(bad))
+        self.assertEqual(store.load(), good)
+        self.assertIsNone(store.previous)
+        self.assertEqual(resolve_db_path(self.replica_settings.db_path), store.directory(good) / "bus.db")
+        saved = json.loads(pointer.read_text(encoding="utf-8"))
+        self.assertEqual(saved["generation"], good)
+        self.assertIsNone(saved["previous"])
+        self.assertFalse(store.directory(bad).exists())
+
+    def test_same_id_legacy_cache_is_redownloaded_and_not_served_on_startup(self) -> None:
+        sync = self.make_sync()
+        sync.sync_once()
+        active = sync.store.active
+        path = sync.store.directory(active) / "manifest.json"
+        payload = {**self.publisher.manifest, "format": 1}
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        set_db_path_overrides(None)
+        restarted = self.make_sync()
+        self.assertIsNone(restarted.store.load())
+        self.assertIsNone(restarted.store.active)
+        self.assertFalse(path.exists())
+        path.parent.mkdir()
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        for item in payload["files"]:
+            file = path.parent / item["file"]
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(b"legacy")
+        self.assertEqual(restarted.sync_once(), "activated")
+        self.assertEqual(restarted.store.active, active)
+        self.assertEqual(restarted.store.manifest(active)["format"], 2)
+        self.assertGreater(self.replica_version(), 0)
+
     def test_activation_serves_primary_versions_without_bumping(self) -> None:
         sync = self.make_sync()
         self.assertEqual(sync.sync_once(), "activated")
@@ -267,8 +439,10 @@ class ReplicaSyncTests(ClusterSyncTestCase):
             primary_versions["download"]["content_hash"],
         )
         self.assertTrue(resolve_db_path(self.replica_settings.city_db_path("Taipei")).is_file())
-        # Unknown city databases resolve inside the generation, never to stale local files.
-        self.assertFalse(resolve_db_path(self.replica_settings.city_db_path("Nowhere")).exists())
+        # Unknown city downloads never fall back to stale local files.
+        self.replica_settings.city_db_path("Nowhere").write_bytes(b"stale")
+        self.assertIsNone(sync.store.download_path("Nowhere"))
+        self.assertIsNone(sync.store.download_path("main"))
         self.assertEqual(sync.sync_once(), "unchanged")
 
     def test_new_primary_generation_is_followed(self) -> None:
@@ -413,6 +587,72 @@ class RuntimeStatePreservationTests(ClusterSyncTestCase):
                 "SELECT avg_seconds, sample_count FROM stop_travel_times WHERE routeid = ? AND from_seq = ? AND source = 'eta'",
                 (routeid, from_seq),
             ).fetchone()
+
+    def test_restart_in_grace_replays_late_commits_once_without_the_primary(self) -> None:
+        sync = self.make_sync()
+        sync.sync_once()
+        old = resolve_db_path(self.replica_settings.db_path)
+        with closing(sqlite3.connect(old)) as db, db:
+            db.execute("INSERT INTO stop_travel_times VALUES ('TPE100', 0, 1, 2, 100, 10, 'eta')")
+            db.execute("INSERT INTO tdx_fetch_state VALUES ('eta:a', NULL, 200, 30, 30)")
+            db.execute("INSERT INTO tdx_fetch_state VALUES ('eta:b', NULL, 200, 30, 30)")
+        self.bump_primary()
+        self.publisher.ensure_current()
+        activate = sync.store.activate
+
+        def late_commit(generation):
+            # After the initial copy but before switching the path pointer.
+            with closing(sqlite3.connect(old)) as db, db:
+                db.execute("UPDATE stop_travel_times SET avg_seconds=150, sample_count=20")
+                db.execute("INSERT INTO stop_travel_times VALUES ('TPE100', 0, 2, 3, 77, 1, 'eta')")
+                db.execute("UPDATE tdx_fetch_state SET last_checked_at=90")
+            activate(generation)
+
+        with mock.patch.object(sync.store, "activate", side_effect=late_commit):
+            self.assertEqual(sync.sync_once(), "activated")
+        new = resolve_db_path(self.replica_settings.db_path)
+        with closing(sqlite3.connect(new)) as db, db:
+            db.execute("UPDATE stop_travel_times SET avg_seconds=250, sample_count=20")
+            db.execute("UPDATE tdx_fetch_state SET last_checked_at=120 WHERE resource_key='eta:b'")
+        self.assertFalse(sync.run_pending_delta())
+        sync.stop()
+
+        for _ in range(2):
+            set_db_path_overrides(None)
+            restarted = GenerationStore(self.replica_settings, self.config.generations_dir)
+            self.assertEqual(restarted.load(), sync.store.active)
+            avg, count = self._eta(new)
+            self.assertEqual(count, 30)
+            self.assertAlmostEqual(avg, (1000 + 2000 + 4000) / 30)
+            self.assertEqual(self._eta(new, from_seq=2), (77, 1))
+            with closing(sqlite3.connect(new)) as db:
+                stamps = dict(db.execute("SELECT resource_key, last_checked_at FROM tdx_fetch_state"))
+                self.assertEqual(stamps, {"eta:a": 90, "eta:b": 120})
+
+    def test_failed_delta_is_atomic_and_retried_after_restart_from_single_server(self) -> None:
+        seed_static(self.replica_settings)
+        source = self.replica_settings.db_path
+        sync = self.make_sync()
+        sync.sync_once()
+        new = resolve_db_path(source)
+        with closing(sqlite3.connect(source)) as db, db:
+            db.execute("INSERT INTO stop_travel_times VALUES ('TPE100', 0, 1, 2, 120, 3, 'eta')")
+            db.execute("INSERT INTO tdx_fetch_state VALUES ('eta:b', NULL, 200, 101, 101)")
+        with closing(sqlite3.connect(new)) as db, db:
+            db.execute(
+                "CREATE TRIGGER fail_delta BEFORE INSERT ON tdx_fetch_state "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END"
+            )
+        self.assertFalse(sync.run_pending_delta(force=True))
+        self.assertIsNone(self._eta(new))
+        with closing(sqlite3.connect(new)) as db, db:
+            db.execute("DROP TRIGGER fail_delta")
+        set_db_path_overrides(None)
+        restarted = self.make_sync()
+        restarted.store.load()
+        self.assertEqual(self._eta(new), (120, 3))
+        self.assertFalse(restarted.run_pending_delta(force=True))
+        self.assertEqual(restarted.sync_once(), "unchanged")
 
     def test_learned_travel_times_and_fetch_state_survive_activation(self) -> None:
         # Primary learned its own value for a segment and one more segment.

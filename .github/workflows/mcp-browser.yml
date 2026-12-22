@@ -26,8 +26,7 @@ jobs:
         env:
           RUN_MCP_BROWSER_TESTS: '1'
         run: python -m pytest test_mcp_browser.py test_mcp.py test_auth_api.py test_account_page.py -q
-      - name: Exercise account integrations, realtime and cluster routing
-        run: >-
-          python -m pytest -q
-          test_integrations_api.py test_main.py test_rate_limit.py test_sync_realtime.py
-          test_cluster_config.py test_cluster_forwarding.py
+      - name: Exercise account integrations, CORS, rate limits and realtime
+        run: python -m pytest test_integrations_api.py test_main.py test_rate_limit.py test_sync_realtime.py -q
+      - name: Exercise cluster forwarding, replication and the tunnel watchdog
+        run: python -m pytest test_cluster_*.py test_supervisor.py -q

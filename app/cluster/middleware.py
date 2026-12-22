@@ -4,12 +4,12 @@ Installed innermost (inside CORS, logging and compression) as a pure ASGI
 middleware. It reads the node's ``ClusterRuntime`` from ``app.state.cluster``;
 without one (unit tests building the app by hand) it is a no-op.
 
-On every node it strips the ``x-yabus-*`` internal headers from incoming
-requests, so a client can never smuggle them through.
+On every node it strips reserved ``x-yabus-*`` request headers except the
+two public bot headers, which the integration endpoints authenticate.
 
-Primary:  a request carrying the valid internal token is a node-to-node call.
-          Forwarded user requests get their original Host/scheme back and every
-          such response is tagged with ``x-yabus-served-by``.
+Primary:  only unforwarded node-to-node calls can access the internal API.
+          Authenticated user forwards get their original Host/scheme/peer
+          back and every such response is tagged with ``x-yabus-served-by``.
 Replica:  requests whose route is primary-authoritative (``routing.Policy.PRIMARY``)
           are streamed to the primary; everything else is served locally. A
           request that already carries ``x-yabus-forwarded-by`` is refused with
@@ -19,16 +19,18 @@ Replica:  requests whose route is primary-authoritative (``routing.Policy.PRIMAR
 from __future__ import annotations
 
 import re
+from ipaddress import ip_address
+from urllib.parse import quote
 
 import httpx
 from starlette.requests import cookie_parser
 
 from app.cluster import routing
 from app.cluster.internal import (
+    CLIENT_IP_HEADER,
     FORWARDED_BY_HEADER,
     FORWARDING_LOOP_CODE,
     HOP_BY_HOP_HEADERS,
-    INTERNAL_HEADERS_BYTES,
     INTERNAL_TOKEN_HEADER,
     PRIMARY_UNAVAILABLE_RETRY_AFTER,
     REQUEST_TOO_LARGE_CODE,
@@ -37,27 +39,43 @@ from app.cluster.internal import (
     primary_unavailable_body,
     token_matches,
 )
+from app.integrations.service_auth import DISCORD_USER_HEADER, SERVICE_TOKEN_HEADER
 from app.logging_utils import get_logger
 
 LOGGER = get_logger("cluster.middleware")
 
 AUTH_TOKEN_COOKIE_NAME = "yabus_auth_token"
+_PUBLIC_YABUS_REQUEST_HEADERS = frozenset({
+    SERVICE_TOKEN_HEADER.encode("ascii"),
+    DISCORD_USER_HEADER.encode("ascii"),
+})
 _HOST_PATTERN = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$|^\[[0-9A-Fa-f:.]+\](?::\d{1,5})?$")
+# ASGI has already percent-decoded the path. Refuse dot segments, controls,
+# backslashes and residual escapes that could become separators/dots on a
+# second decoding pass. The query string never participates in routing.
+_AMBIGUOUS_PATH = re.compile(
+    r"(?:^|/)\.{1,2}(?:/|$)|[\\\x00-\x1f\x7f]|%(?:25|2e|2f|5c)", re.IGNORECASE
+)
 
 # Request headers never passed to the primary (besides hop-by-hop ones).
 _DROP_REQUEST_HEADERS = HOP_BY_HOP_HEADERS | {
     "host",
     "content-length",
     "accept-encoding",
+    "x-forwarded-for",
     "x-forwarded-host",
     "x-forwarded-proto",
 }
 # Response headers never passed back to the client. CORS and Date/Server are
 # re-added by this node's own middleware/server; duplicates break browsers.
+# Only drop cluster markers: X-YABUS-Sync-Revision is a public response header.
 _DROP_RESPONSE_HEADERS = HOP_BY_HOP_HEADERS | {
     "server",
     "date",
     SERVED_BY_HEADER,
+    CLIENT_IP_HEADER,
+    FORWARDED_BY_HEADER,
+    INTERNAL_TOKEN_HEADER,
 }
 _UPSTREAM_UNAVAILABLE_STATUSES = frozenset({502, 503, 504})
 
@@ -133,13 +151,17 @@ class ClusterMiddleware:
         raw_headers = list(scope.get("headers") or ())
         presented_token = None
         forwarded_by = None
+        forwarded_ip = None
         clean_headers = []
         for key, value in raw_headers:
-            if key in INTERNAL_HEADERS_BYTES:
-                if key == INTERNAL_TOKEN_HEADER.encode("latin-1"):
+            name = key.lower()
+            if name.startswith(b"x-yabus-") and name not in _PUBLIC_YABUS_REQUEST_HEADERS:
+                if name == INTERNAL_TOKEN_HEADER.encode("ascii"):
                     presented_token = value.decode("latin-1")
-                elif key == FORWARDED_BY_HEADER.encode("latin-1"):
+                elif name == FORWARDED_BY_HEADER.encode("ascii"):
                     forwarded_by = value.decode("latin-1")
+                elif name == CLIENT_IP_HEADER.encode("ascii"):
+                    forwarded_ip = value.decode("latin-1")
                 continue
             clean_headers.append((key, value))
         # Mutate in place: the router records the matched route in this same
@@ -149,7 +171,9 @@ class ClusterMiddleware:
 
         config = runtime.config
         if config.is_primary:
-            await self._handle_primary(runtime, scope, receive, send, presented_token, forwarded_by)
+            await self._handle_primary(
+                runtime, scope, receive, send, presented_token, forwarded_by, forwarded_ip
+            )
             return
 
         # ----- replica -----
@@ -171,6 +195,9 @@ class ClusterMiddleware:
             return
 
         path = scope.get("path") or "/"
+        if scope["type"] == "http" and _AMBIGUOUS_PATH.search(path):
+            await send_json(send, 400, json_body("Invalid request path.", "bad_request"))
+            return
         method = scope.get("method") or "GET"
         policy = routing.classify(path, method)
 
@@ -203,7 +230,9 @@ class ClusterMiddleware:
         await self.app(scope, receive, send)
 
     # ------------------------------------------------------------------ primary
-    async def _handle_primary(self, runtime, scope, receive, send, presented_token, forwarded_by):
+    async def _handle_primary(
+        self, runtime, scope, receive, send, presented_token, forwarded_by, forwarded_ip
+    ):
         config = runtime.config
         internal = config.internal_api_enabled and token_matches(
             presented_token, config.internal_token
@@ -215,14 +244,16 @@ class ClusterMiddleware:
                 _client_ip(scope),
             )
         state = scope["state"]
-        state["internal_authenticated"] = internal
+        # Authenticating the forwarding replica does not authenticate its
+        # user as an internal caller, even if a proxy rewrites the target.
+        state["internal_authenticated"] = internal and forwarded_by is None
         if not internal:
             await self.app(scope, receive, send)
             return
 
         state["forwarded_by"] = forwarded_by
         if forwarded_by is not None:
-            _restore_forwarded_origin(scope)
+            _restore_forwarded_origin(scope, forwarded_ip)
 
         served_by = config.node_id.encode("latin-1")
 
@@ -260,7 +291,11 @@ class ClusterMiddleware:
         except _ClientDisconnected:
             return
 
-        request = _build_forward_request(runtime, scope, body)
+        try:
+            request = _build_forward_request(runtime, scope, body)
+        except (httpx.InvalidURL, UnicodeError):
+            await send_json(send, 400, json_body("Invalid request target.", "bad_request"))
+            return
         client = runtime.primary_client.get_async()
         try:
             response = await client.send(request, stream=True)
@@ -375,9 +410,11 @@ def _build_forward_request(runtime, scope, body: bytes) -> httpx.Request:
     if host:
         headers.append((b"x-forwarded-host", host))
     headers.append((b"x-forwarded-proto", proto.encode("latin-1")))
-    if not has_cf_ip:
-        client_ip = _client_ip(scope)
-        if client_ip:
+    headers.append((FORWARDED_BY_HEADER.encode("ascii"), config.node_id.encode("ascii")))
+    client_ip = _client_ip(scope)
+    if client_ip:
+        headers.append((CLIENT_IP_HEADER.encode("ascii"), client_ip.encode("ascii")))
+        if not has_cf_ip:
             headers.append((b"cf-connecting-ip", client_ip.encode("latin-1")))
     # Ask for an unencoded body: this node's own compression middleware
     # negotiates with the end client.
@@ -385,7 +422,9 @@ def _build_forward_request(runtime, scope, body: bytes) -> httpx.Request:
     for name, value in runtime.primary_client.internal_headers().items():
         headers.append((name.encode("latin-1"), value.encode("latin-1")))
 
-    raw_path = scope.get("raw_path") or scope.get("path", "/").encode("utf-8")
+    # Build from exactly the decoded path we classified. Never let a second
+    # interpretation of raw_path select a different upstream route.
+    raw_path = quote(scope["path"]).encode("ascii")
     query = scope.get("query_string") or b""
     target = raw_path + (b"?" + query if query else b"")
     url = httpx.URL(config.primary_url).copy_with(raw_path=target)
@@ -399,8 +438,13 @@ def _build_forward_request(runtime, scope, body: bytes) -> httpx.Request:
     )
 
 
-def _restore_forwarded_origin(scope) -> None:
+def _restore_forwarded_origin(scope, forwarded_ip: str | None = None) -> None:
     """Make a forwarded request look like it arrived at the primary directly."""
+    if forwarded_ip and "%" not in forwarded_ip:
+        try:
+            scope["client"] = (str(ip_address(forwarded_ip)), 0)
+        except ValueError:
+            pass  # Keep the actual peer for a malformed/non-IP client.
     forwarded_host = None
     forwarded_proto = None
     for key, value in scope["headers"]:
@@ -414,4 +458,3 @@ def _restore_forwarded_origin(scope) -> None:
         ] + [(b"host", forwarded_host.encode("latin-1"))]
     if forwarded_proto in ("http", "https"):
         scope["scheme"] = forwarded_proto
-

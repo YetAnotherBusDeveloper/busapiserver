@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -237,7 +238,7 @@ CREATE TABLE IF NOT EXISTS accounts (
 
 CREATE TABLE IF NOT EXISTS account_oauth_identities (
     provider         TEXT NOT NULL
-                     CHECK (provider IN ('discord', 'google')),
+                     CHECK (provider IN ('discord', 'google', 'apple')),
     provider_user_id TEXT NOT NULL,
     account_id       INTEGER NOT NULL,
     email            TEXT,
@@ -251,6 +252,33 @@ CREATE TABLE IF NOT EXISTS account_oauth_identities (
 
 CREATE INDEX IF NOT EXISTS idx_account_oauth_identities_account
     ON account_oauth_identities(account_id);
+
+-- Sign in with Apple refresh tokens, kept only so the authorization can be
+-- revoked when the account is deleted (App Store Review Guideline 5.1.1(v)).
+CREATE TABLE IF NOT EXISTS account_apple_tokens (
+    provider         TEXT NOT NULL DEFAULT 'apple'
+                     CHECK (provider = 'apple'),
+    provider_user_id TEXT NOT NULL PRIMARY KEY,
+    client_id        TEXT NOT NULL,
+    refresh_token    TEXT NOT NULL,
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    FOREIGN KEY (provider, provider_user_id)
+        REFERENCES account_oauth_identities(provider, provider_user_id)
+        ON DELETE CASCADE
+);
+
+-- Refresh tokens of deleted accounts still waiting for Apple to confirm the
+-- revocation. Deliberately not tied to accounts, so a failed revoke call can
+-- be retried after the account rows are gone.
+CREATE TABLE IF NOT EXISTS apple_token_revocations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id       TEXT NOT NULL,
+    refresh_token   TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_attempt_at INTEGER
+);
 
 CREATE TABLE IF NOT EXISTS account_devices (
     id           INTEGER PRIMARY KEY,
@@ -316,7 +344,7 @@ CREATE TABLE IF NOT EXISTS auth_pending_account_merges (
     target_account_id INTEGER NOT NULL,
     source_account_id INTEGER NOT NULL,
     provider          TEXT NOT NULL
-                      CHECK (provider IN ('discord', 'google')),
+                      CHECK (provider IN ('discord', 'google', 'apple')),
     provider_user_id  TEXT NOT NULL,
     created_at        INTEGER NOT NULL,
     expires_at        INTEGER NOT NULL,
@@ -364,6 +392,13 @@ CREATE INDEX IF NOT EXISTS idx_announcement_push_tokens_platform
     ON announcement_push_tokens(platform);
 CREATE INDEX IF NOT EXISTS idx_announcement_push_tokens_last_seen_at
     ON announcement_push_tokens(last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS announcement_apns_tokens (
+    token        TEXT NOT NULL,
+    environment  TEXT NOT NULL CHECK (environment IN ('sandbox', 'production')),
+    last_seen_ms INTEGER NOT NULL,
+    PRIMARY KEY (token, environment)
+);
 
 CREATE TABLE IF NOT EXISTS announcement_reactions (
     announcement_id TEXT    NOT NULL,
@@ -662,7 +697,6 @@ def _configure_connection(connection: sqlite3.Connection) -> sqlite3.Connection:
 # afterwards lands in the new generation while open ones finish on the old one.
 # Keys are canonical paths of the configured files (settings.db_path, ...).
 _db_path_overrides: dict[str, Path] = {}
-_db_dir_overrides: dict[str, Path] = {}
 _db_path_overrides_lock = threading.Lock()
 
 
@@ -670,30 +704,17 @@ def _canonical_db_path(db_path: str | Path) -> str:
     return os.path.normcase(os.path.abspath(os.fspath(db_path)))
 
 
-def set_db_path_overrides(
-    files: dict[str | Path, str | Path] | None = None,
-    directories: dict[str | Path, str | Path] | None = None,
-) -> None:
-    """Atomically replace the path overrides (``None``/empty clears them).
-
-    ``files`` maps a configured database path to the file actually opened.
-    ``directories`` maps a configured directory to a replacement directory for
-    files that have no exact mapping (per-city download databases).
-    """
-    global _db_path_overrides, _db_dir_overrides
+def set_db_path_overrides(files: dict[str | Path, str | Path] | None = None) -> None:
+    """Atomically replace exact file mappings (``None``/empty clears them)."""
+    global _db_path_overrides
     new_files = {_canonical_db_path(key): Path(value) for key, value in (files or {}).items()}
-    new_dirs = {
-        _canonical_db_path(key): Path(value) for key, value in (directories or {}).items()
-    }
     with _db_path_overrides_lock:
         # Rebind instead of mutating so lock-free readers see either mapping whole.
         _db_path_overrides = new_files
-        _db_dir_overrides = new_dirs
 
 
 def update_db_path_overrides(
     files: dict[str | Path, str | Path] | None = None,
-    directories: dict[str | Path, str | Path] | None = None,
     *,
     remove: Iterable[str | Path] = (),
 ) -> None:
@@ -702,34 +723,22 @@ def update_db_path_overrides(
     Lets one owner (a replica's generation store) swap its own mappings without
     disturbing others registered in the same process.
     """
-    global _db_path_overrides, _db_dir_overrides
+    global _db_path_overrides
     with _db_path_overrides_lock:
         new_files = dict(_db_path_overrides)
-        new_dirs = dict(_db_dir_overrides)
         for key in remove:
-            canonical = _canonical_db_path(key)
-            new_files.pop(canonical, None)
-            new_dirs.pop(canonical, None)
+            new_files.pop(_canonical_db_path(key), None)
         new_files.update({_canonical_db_path(k): Path(v) for k, v in (files or {}).items()})
-        new_dirs.update({_canonical_db_path(k): Path(v) for k, v in (directories or {}).items()})
         _db_path_overrides = new_files
-        _db_dir_overrides = new_dirs
 
 
 def resolve_db_path(db_path: str | Path) -> Path:
     """Return the file a configured database path currently refers to."""
     files = _db_path_overrides
-    directories = _db_dir_overrides
-    if not files and not directories:
-        return Path(db_path)
-    key = _canonical_db_path(db_path)
-    override = files.get(key)
-    if override is not None:
-        return override
-    if directories:
-        directory = directories.get(os.path.dirname(key))
-        if directory is not None:
-            return directory / os.path.basename(os.fspath(db_path))
+    if files:
+        override = files.get(_canonical_db_path(db_path))
+        if override is not None:
+            return override
     return Path(db_path)
 
 
@@ -797,6 +806,8 @@ def init_app_db(db_path: str | Path) -> None:
             _migrate_account_devices_add_device_name(connection)
             _migrate_feedback_optional_details(connection)
             _migrate_integration_link_binding(connection)
+        # The provider rebuild must toggle foreign_keys outside a transaction.
+        _migrate_oauth_provider_checks(connection)
 
 
 # Tables that hold application data (auth, analytics, announcements, feedback,
@@ -813,6 +824,7 @@ APP_TABLES = (
     "request_analytics",
     "announcements",
     "announcement_push_tokens",
+    "announcement_apns_tokens",
     "announcement_reactions",
     "feedbacks",
     "account_sync_documents",
@@ -877,6 +889,82 @@ def migrate_app_tables_from_main(main_db_path: str | Path, app_db_path: str | Pa
         main_conn.commit()
 
     return migrated_any
+
+
+# Tables whose provider CHECK constraint must allow every sign-in provider.
+# auth_oauth_states is left alone: Sign in with Apple has no browser flow.
+_PROVIDER_CHECKED_TABLES = ("account_oauth_identities", "auth_pending_account_merges")
+
+
+def _app_schema_create_table_sql(table: str) -> str:
+    match = re.search(
+        rf"CREATE TABLE IF NOT EXISTS {table} \(.*?\n\);",
+        APP_SCHEMA_SQL,
+        flags=re.DOTALL,
+    )
+    if match is None:
+        raise RuntimeError(f"{table} is missing from APP_SCHEMA_SQL")
+    return match.group(0)
+
+
+def _stale_provider_check_tables(connection: sqlite3.Connection) -> list[str]:
+    stale = []
+    for table in _PROVIDER_CHECKED_TABLES:
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        if row is not None and "'apple'" not in row["sql"]:
+            stale.append(table)
+    return stale
+
+
+def _migrate_oauth_provider_checks(connection: sqlite3.Connection) -> None:
+    """Rebuild tables created before Sign in with Apple existed.
+
+    SQLite cannot alter a CHECK constraint, so the old tables are copied into
+    ones built from the current schema (SQLite's documented 12-step table
+    rebuild). Nothing references these tables by foreign key except
+    account_apple_tokens, which resolves to the rebuilt table by name.
+    """
+    if not _stale_provider_check_tables(connection):
+        return
+
+    # PRAGMA foreign_keys is ignored inside a transaction.
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys = OFF;")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        # Re-check under the write lock: another process may have finished
+        # the rebuild while this one waited.
+        for table in _stale_provider_check_tables(connection):
+            rebuilt = f"{table}__provider_rebuild"
+            connection.execute(
+                _app_schema_create_table_sql(table).replace(
+                    f"CREATE TABLE IF NOT EXISTS {table} ",
+                    f"CREATE TABLE {rebuilt} ",
+                    1,
+                )
+            )
+            columns = ", ".join(
+                row["name"]
+                for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+            )
+            connection.execute(
+                f"INSERT INTO {rebuilt} ({columns}) SELECT {columns} FROM {table}"
+            )
+            connection.execute(f"DROP TABLE {table}")
+            connection.execute(f"ALTER TABLE {rebuilt} RENAME TO {table}")
+        if connection.execute("PRAGMA foreign_key_check").fetchall():
+            raise RuntimeError("Foreign key check failed after rebuilding provider tables.")
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.execute("PRAGMA foreign_keys = ON;")
+    # Dropping the old tables dropped their indexes too.
+    connection.executescript(APP_SCHEMA_SQL)
 
 
 def _migrate_feedback_optional_details(connection: sqlite3.Connection) -> None:

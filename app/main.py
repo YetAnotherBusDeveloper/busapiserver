@@ -57,6 +57,8 @@ from app.tdx_auth import TDXTokenManager
 from app.tdx_client import TDXClient
 
 LOGGER = get_logger("main")
+# DELETE covers account deletion, unlinking, push and reminder removal.
+# Cross-origin requests cannot use the auth cookie.
 CORS_ALLOW_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
 # How often the scheduler thread surfaces to check for shutdown or a queued
 # manual sync. Short enough that stopping the server is not perceptibly delayed.
@@ -258,8 +260,6 @@ def _record_request_analytics_safe(request: Request, path: str, status_code: int
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Register cleanup as each resource starts. In particular a failure before
-    # yield must stop the engine, but must not join an unstarted scheduler.
     async with contextlib.AsyncExitStack() as cleanup:
         cluster = _start_services(app, cleanup)
         async with app.state.mcp_lifespan():
@@ -271,13 +271,14 @@ async def lifespan(app: FastAPI):
 
 
 def _start_services(app: FastAPI, cleanup: contextlib.AsyncExitStack) -> ClusterRuntime:
+    """Register teardown as we acquire resources, including during startup."""
     settings = app.state.settings
     log_dir = setup_logging(settings.project_dir)
     cleanup.callback(shutdown_logging)
     cluster = ClusterRuntime(
         settings, app.state.cluster_config, **(app.state.cluster_options or {})
     )
-    # Cluster startup itself can start multiple workers before one fails.
+    # startup() itself starts several independent workers and may fail partway.
     cleanup.push_async_callback(cluster.ashutdown)
     cleanup.push_async_callback(asyncio.to_thread, cluster.shutdown)
     if cluster.is_app_data_authority:
@@ -358,6 +359,7 @@ def _start_services(app: FastAPI, cleanup: contextlib.AsyncExitStack) -> Cluster
     if eta_observations is not None:
         eta_observations.start()
         cleanup.push_async_callback(asyncio.to_thread, eta_observations.close)
+
     # Arrival reminders and remote trip-request expiry write app data, so only
     # the app-data authority runs them (a replica copy would double-deliver).
     integration_engine = (
@@ -373,6 +375,11 @@ def _start_services(app: FastAPI, cleanup: contextlib.AsyncExitStack) -> Cluster
         integration_engine.start()
         cleanup.push_async_callback(asyncio.to_thread, integration_engine.stop)
 
+    if scheduler_thread is not None:
+        scheduler_thread.start()
+        cleanup.push_async_callback(asyncio.to_thread, scheduler_thread.join, timeout=5)
+    cleanup.callback(scheduler_stop_event.set)
+
     # Nothing in the app depends on the tunnel being up, so let it connect in the
     # background instead of holding startup open for it.
     tunnel_token = _embedded_tunnel_token()
@@ -381,17 +388,11 @@ def _start_services(app: FastAPI, cleanup: contextlib.AsyncExitStack) -> Cluster
     if tunnel_token:
         app.state.tunnel_task = asyncio.create_task(_start_tunnel(app, tunnel_token))
         cleanup.push_async_callback(_stop_tunnel, app)
-
-    if scheduler_thread is not None:
-        scheduler_thread.start()
-        cleanup.push_async_callback(asyncio.to_thread, scheduler_thread.join, timeout=5)
-    cleanup.callback(scheduler_stop_event.set)
     return cluster
 
 
 async def _stop_tunnel(app: FastAPI) -> None:
-    # Settle the start task first: a tunnel that finished connecting during
-    # shutdown has published itself to app.state by the time this returns.
+    # Settle the start task before checking for a published connector.
     tunnel_task = app.state.tunnel_task
     if tunnel_task is not None and not tunnel_task.done():
         tunnel_task.cancel()
@@ -413,7 +414,7 @@ def configure_cors(app: FastAPI, origins: Sequence[str]) -> None:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(origins),
-        # Include account sync writes and link, push and reminder removal.
+        # Account sync and account management require PUT and DELETE preflights.
         allow_methods=list(CORS_ALLOW_METHODS),
         allow_headers=["*"],
         expose_headers=["Retry-After"],

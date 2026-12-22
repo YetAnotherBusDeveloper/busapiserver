@@ -20,7 +20,6 @@ from app.db import (
     load_path_points,
     load_route_static,
     path_exists,
-    resolve_db_path,
     route_exists,
 )
 from app.config import CITY_NAME_TO_PREFIX, CITY_PREFIX_TO_NAME, guess_city_from_routeid
@@ -425,11 +424,19 @@ def brand_icon() -> FileResponse:
     return FileResponse(WEB_ROOT / "static" / "icon_transparent.png", media_type="image/png")
 
 
+def _download_path(request: Request, city: str | None = None) -> Path | None:
+    state = request.app.state
+    config = getattr(state, "cluster_config", None)
+    if config and config.is_replica:
+        runtime = getattr(state, "cluster", None)
+        return runtime.store.download_path(city) if runtime and runtime.store else None
+    return state.settings.download_db_path if city is None else state.settings.city_db_path(city)
+
+
 @router.get("/downloads/bus.db")
 def download_bus_db(request: Request) -> FileResponse:
-    # resolve_db_path: replicas serve the active snapshot generation.
-    db_path = resolve_db_path(request.app.state.settings.download_db_path)
-    if not db_path.exists():
+    db_path = _download_path(request)
+    if not db_path or not db_path.is_file():
         raise HTTPException(status_code=404, detail="bus.db does not exist yet.")
     return FileResponse(db_path, filename="bus.db")
 
@@ -439,8 +446,8 @@ def download_city_db(name: str, request: Request) -> FileResponse:
     if not _download_name_pattern.fullmatch(name):
         raise HTTPException(status_code=404, detail="Invalid download database name.")
 
-    db_path = resolve_db_path(request.app.state.settings.download_db_path.parent / f"{name}.db")
-    if not db_path.exists():
+    db_path = _download_path(request, name)
+    if not db_path or not db_path.is_file():
         raise HTTPException(status_code=404, detail=f"{name}.db does not exist yet.")
     return FileResponse(db_path, filename=f"{name}.db")
 

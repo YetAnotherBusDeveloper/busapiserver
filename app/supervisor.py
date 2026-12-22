@@ -14,10 +14,11 @@ The supervisor (standard library only) runs two children:
 The connector is started only after ``--recovery-threshold`` consecutive
 ready probes and is stopped as soon as the API is not ready for
 ``--failure-threshold`` probes, crashes (including SIGSEGV / Windows access
-violations), exits, or hangs (no probe answer for ``--hang-timeout`` seconds,
-after which the API is killed and restarted). A replica whose primary is down
-still answers ready -- guest mode -- so it stays exposed. Crashed children are
-restarted with exponential backoff; SIGTERM/SIGINT stop the connector first,
+violations), exits, or stops answering (timeouts or a closed listener for
+``--hang-timeout`` seconds, after which the API is killed and restarted).
+A replica whose primary is down still answers ready -- guest mode -- so it
+stays exposed. Crashes and connector launch failures are retried with
+exponential backoff; SIGTERM/SIGINT stop the connector first,
 then the API. The API child's environment carries ``YABUS_SUPERVISED=1`` and
 an empty ``CLOUDFLARED_TUNNEL_TOKEN`` (which the API's ``.env`` loader never
 overrides), so the embedded tunnel in ``app.main`` never starts alongside the
@@ -34,16 +35,16 @@ import argparse
 import json
 import logging
 import os
-from pathlib import Path
 import shlex
 import signal
 import subprocess
 import sys
 import threading
 import time
-from typing import Any
 import urllib.error
 import urllib.request
+from pathlib import Path
+from typing import Any
 
 LOGGER = logging.getLogger("yabus.supervisor")
 
@@ -292,18 +293,13 @@ class Supervisor:
         self._api_failures = 0
         self._connector_restart_at = 0.0
         self._connector_failures = 0
+        self._connector_start_error: str | None = None
 
     # -- decisions -------------------------------------------------------------
     def _backoff(self, failures: int) -> float:
-        return min(self.restart_backoff_max, 1.0 * (2 ** max(0, failures - 1)))
-
-    def _expose(self) -> None:
-        if self.connector_command is None or self.connector.running:
-            return
-        if time.monotonic() < self._connector_restart_at:
-            return
-        LOGGER.info("api ready; starting connector")
-        self.connector.start(self.connector_command, self.connector_env)
+        # A broken connector can be absent indefinitely. Cap the exponent
+        # before computing the delay, not just the resulting float.
+        return min(self.restart_backoff_max, 2.0 ** min(30, max(0, failures - 1)))
 
     def _unexpose(self, reason: str) -> None:
         if self.connector.running:
@@ -358,14 +354,15 @@ class Supervisor:
             self.consecutive_ready = 0
             self.consecutive_failures += 1
 
-        # Hang: the process is alive but has stopped answering.
+        # A closed listener and a stalled accept loop both leave a live but
+        # silent process. A responsive 503 is different: withdraw, don't kill.
         if managed_api and self.api.running:
             started = self.api.started_at or now
-            if self.ever_ready and result == "timeout":
+            if self.ever_ready and result in ("timeout", "down"):
                 silent_since = self.last_answer_at or started
                 if now - silent_since >= self.hang_timeout:
-                    self._restart_api("api_hang")
-                    self.state = "api_hung"
+                    self._restart_api("api_hang" if result == "timeout" else "listener_down")
+                    self.state = "api_hung" if result == "timeout" else "api_down"
                     return
             elif not self.ever_ready and now - started >= self.startup_timeout:
                 self._restart_api("api_startup_timeout")
@@ -381,6 +378,15 @@ class Supervisor:
             self._supervise_connector(now)
             self.state = "serving" if self.connector.running or self.connector_command is None else "exposing"
 
+    def _schedule_connector_restart(self, now: float) -> None:
+        self._connector_failures += 1
+        delay = self._backoff(self._connector_failures)
+        self._connector_restart_at = now + delay
+        LOGGER.error(
+            "connector restart scheduled reason=%s delay_s=%.1f",
+            self._connector_start_error or "exited", delay,
+        )
+
     def _supervise_connector(self, now: float) -> None:
         if self.connector_command is None:
             return
@@ -388,19 +394,24 @@ class Supervisor:
             if self.connector.started_at and now - self.connector.started_at > 60:
                 self._connector_failures = 0
             return
-        if self.connector.process is not None and not self.connector.expected_stop:
-            # Crashed or exited on its own: restart with backoff.
-            if self._connector_restart_at == 0.0:
-                self._connector_failures += 1
-                delay = self._backoff(self._connector_failures)
-                self._connector_restart_at = now + delay
-                LOGGER.error("connector restart scheduled delay_s=%.1f", delay)
-                return
+        if self._connector_restart_at:
+            # A failed Popen has no process handle but still needs backoff.
             if now < self._connector_restart_at:
                 return
             self.connector.restarts += 1
-        self._connector_restart_at = 0.0
-        self._expose()
+            self._connector_restart_at = 0.0
+        elif self.connector.process is not None and not self.connector.expected_stop:
+            self._schedule_connector_restart(now)
+            return
+        LOGGER.info("api ready; starting connector")
+        try:
+            self.connector.start(self.connector_command, self.connector_env)
+        except (OSError, subprocess.SubprocessError) as exc:
+            # Don't surface the command, environment or executable path.
+            self._connector_start_error = type(exc).__name__
+            self._schedule_connector_restart(time.monotonic())
+        else:
+            self._connector_start_error = None
 
     # -- status ------------------------------------------------------------------
     def status(self) -> dict[str, Any]:
@@ -415,7 +426,11 @@ class Supervisor:
                 "consecutive_ready": self.consecutive_ready,
                 "consecutive_failures": self.consecutive_failures,
             },
-            "connector": {**self.connector.status(), "configured": self.connector_command is not None},
+            "connector": {
+                **self.connector.status(),
+                "configured": self.connector_command is not None,
+                "last_start_error": self._connector_start_error,
+            },
         }
 
     def write_status(self) -> None:

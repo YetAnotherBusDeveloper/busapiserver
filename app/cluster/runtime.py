@@ -42,7 +42,11 @@ class ClusterRuntime:
 
         if config.is_replica:
             from app.cluster.analytics import AnalyticsShipper
-            from app.cluster.primary import PrimaryClient, PrimaryMonitor, TokenIntrospector
+            from app.cluster.primary import (
+                PrimaryClient,
+                PrimaryMonitor,
+                TokenIntrospector,
+            )
             from app.cluster.replica_sync import GenerationStore, ReplicaSynchronizer
 
             self.primary_client = PrimaryClient(
@@ -134,6 +138,8 @@ class ClusterRuntime:
                     worker.stop()
                 except Exception:  # pragma: no cover - best effort
                     LOGGER.exception("cluster worker stop failed")
+        if self.store is not None:
+            self.store.clear_overrides()
         if self.primary_client is not None:
             self.primary_client.close()
 
@@ -206,6 +212,7 @@ class ClusterRuntime:
             "state": "stale" if stale else payload.get("state", "unknown"),
             "connector_running": bool(connector.get("running")),
             "connector_restarts": connector.get("restarts"),
+            "connector_start_error": connector.get("last_start_error"),
             "last_exit": connector.get("last_exit"),
             "updated_at": _int_or_none(updated_at),
         }

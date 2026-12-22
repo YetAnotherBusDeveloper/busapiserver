@@ -17,9 +17,15 @@ from starlette.routing import Mount
 from app.cluster import routing
 from app.cluster.config import ClusterConfig, ClusterConfigError
 from app.cluster.primary import PrimaryClient, PrimaryMonitor, TokenIntrospector
+from app.cluster.runtime import ClusterRuntime
 from app.db import set_db_path_overrides
 from app.main import create_app
-from cluster_test_utils import INTERNAL_TOKEN, make_settings, primary_config, replica_config
+from cluster_test_utils import (
+    INTERNAL_TOKEN,
+    make_settings,
+    primary_config,
+    replica_config,
+)
 
 
 def _iter_paths(routes, prefix=""):
@@ -183,6 +189,29 @@ class MonitorTests(unittest.TestCase):
         self.responses = [httpx.Response(508)]
         self.assertEqual(self.monitor.probe_once(), "misconfigured")
 
+    def test_failed_probes_do_not_wake_their_own_retry_loop(self) -> None:
+        self.responses = [
+            httpx.Response(503), httpx.ConnectTimeout("timeout"),
+            httpx.ConnectError("down"), httpx.Response(200, content=b"not JSON"),
+        ]
+        # Inspect the event at the wait boundary, without sleeping or racing
+        # a real thread. A set event would bypass the configured interval.
+        waits = []
+
+        def wait(*, timeout):
+            waits.append((timeout, self.monitor._wake.is_set()))
+            if len(waits) == 4:
+                self.monitor._stop.set()
+
+        with mock.patch.object(self.monitor._wake, "wait", side_effect=wait):
+            self.monitor._run()
+        self.assertEqual(len(waits), 4)
+        for interval, already_awake in waits:
+            self.assertFalse(already_awake)
+            self.assertGreater(interval, 0)
+        self.monitor.record_failure("forwarding_failed")
+        self.assertTrue(self.monitor._wake.is_set())
+
     def test_introspection_singleflight_and_cache(self) -> None:
         calls = []
 
@@ -221,6 +250,54 @@ class RoleWorkerTests(unittest.TestCase):
     def tearDown(self) -> None:
         set_db_path_overrides(None)
         self._tmp.cleanup()
+
+    def test_partial_replica_startup_stops_workers_and_closes_clients(self) -> None:
+        settings = make_settings(self.root)
+        config = replica_config(self.root)
+        app = create_app(settings, cluster_config=config)
+        runtime = ClusterRuntime(
+            settings, config, sync_transport=httpx.MockTransport(lambda request: httpx.Response(503))
+        )
+        self.addCleanup(runtime.shutdown)
+        with (
+            mock.patch("app.main.ClusterRuntime", return_value=runtime),
+            mock.patch.object(runtime.shipper, "start", side_effect=RuntimeError("shipper failed")),
+            mock.patch.object(runtime.primary_client, "aclose", wraps=runtime.primary_client.aclose) as close,
+            mock.patch("app.main.shutdown_logging") as shutdown_logging,
+            mock.patch("app.main.setup_logging"),
+            self.assertRaisesRegex(RuntimeError, "shipper failed"),
+            TestClient(app),
+        ):
+            self.fail("lifespan should not reach ready")
+        self.assertIsNone(runtime.monitor._thread)
+        self.assertIsNone(runtime.synchronizer._thread)
+        self.assertFalse(runtime.lifespan_ready)
+        close.assert_awaited_once()
+        shutdown_logging.assert_called_once()
+
+    def test_late_startup_failure_unwinds_previously_started_resources(self) -> None:
+        settings = make_settings(self.root)
+        config = replica_config(self.root)
+        app = create_app(settings, cluster_config=config, cluster_options={"start_workers": False})
+        collector = mock.Mock()
+        collector.start.side_effect = RuntimeError("collector failed")
+        with (
+            mock.patch("app.main.setup_logging"),
+            mock.patch("app.main.shutdown_logging"),
+            mock.patch("app.main.build_collector", return_value=collector),
+            mock.patch("app.main.AnalyticsWriter") as writer,
+            mock.patch("app.main.TDXClient") as tdx,
+            mock.patch.object(ClusterRuntime, "shutdown") as shutdown,
+            mock.patch.object(ClusterRuntime, "ashutdown") as ashutdown,
+            self.assertRaisesRegex(RuntimeError, "collector failed"),
+            TestClient(app),
+        ):
+            self.fail("lifespan should not reach ready")
+        writer.return_value.start.assert_called_once()
+        writer.return_value.close.assert_called_once()
+        tdx.return_value.close.assert_called_once()
+        shutdown.assert_called_once()
+        ashutdown.assert_awaited_once()
 
     def test_primary_lifespan_runs_scheduler_and_owns_app_db(self) -> None:
         settings = make_settings(self.root, reminder_engine_enabled=True)

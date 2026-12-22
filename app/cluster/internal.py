@@ -7,16 +7,15 @@ import json
 
 # Sent by a replica on every request to the primary (forwarded or internal).
 INTERNAL_TOKEN_HEADER = "x-yabus-internal-token"
-# Node id of the replica that forwarded a request. Its presence on a request
-# arriving at a replica means a forwarding loop (or a spoof) and is refused.
+# Present only on forwarded user requests, never on internal RPCs. A replica
+# refuses this marker; a primary must not grant internal API access with it.
 FORWARDED_BY_HEADER = "x-yabus-forwarded-by"
+# The replica's ASGI peer, not an IP claimed by a public request header.
+CLIENT_IP_HEADER = "x-yabus-client-ip"
 # Added by the primary to every response for an internally authenticated
 # request, so a replica can tell "the primary answered 503" from "something in
 # between (proxy, tunnel) failed to reach it".
 SERVED_BY_HEADER = "x-yabus-served-by"
-
-INTERNAL_HEADERS = frozenset({INTERNAL_TOKEN_HEADER, FORWARDED_BY_HEADER, SERVED_BY_HEADER})
-INTERNAL_HEADERS_BYTES = frozenset(name.encode("latin-1") for name in INTERNAL_HEADERS)
 
 # RFC 9110 section 7.6.1 connection-specific headers, never forwarded.
 HOP_BY_HOP_HEADERS = frozenset(

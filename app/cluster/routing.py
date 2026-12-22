@@ -36,15 +36,15 @@ Adding an endpoint (e.g. the Discord bot account APIs)
 3. Background jobs that write app data (reminder dispatch, notification
    fan-out) must run only where ``ClusterRuntime.is_app_data_authority`` is
    true, i.e. on the primary.
-4. ``test_cluster_routing.py`` fails for any registered route not covered by an
+4. ``test_cluster_config.py`` fails for any registered route not covered by an
    explicit rule, so a new endpoint cannot silently fall through.
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
-import re
 
 
 class Policy(str, Enum):

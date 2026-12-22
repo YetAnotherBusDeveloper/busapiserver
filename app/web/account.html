@@ -296,6 +296,10 @@
           <md-outlined-button id="logoutAllButton" style="--md-outlined-button-outline-color: var(--md-sys-color-error); --md-outlined-button-label-text-color: var(--md-sys-color-error);">
             登出所有裝置
           </md-outlined-button>
+          <md-filled-button id="deleteAccountButton" style="--md-filled-button-container-color: var(--md-sys-color-error); --md-filled-button-label-text-color: var(--md-sys-color-on-error);">
+            <md-icon slot="icon">delete_forever</md-icon>
+            刪除帳號
+          </md-filled-button>
         </div>
       </section>
 
@@ -454,7 +458,10 @@
     }
 
     function providerLabel(provider) {
-      return provider === "google" ? "Google" : provider === "discord" ? "Discord" : provider || "Unknown";
+      return provider === "google" ? "Google"
+        : provider === "discord" ? "Discord"
+        : provider === "apple" ? "Apple"
+        : provider || "Unknown";
     }
 
     function providerClass(provider) {
@@ -803,6 +810,32 @@
       }
     }
 
+    async function deleteAccount() {
+      if (!state.session || !state.session.token) {
+        return;
+      }
+      if (!confirm("確定要刪除帳號嗎？\n\n雲端同步的收藏與偏好設定、意見回饋、公告表情回應、AI 收藏授權，以及所有裝置的登入狀態都會一併刪除，無法復原。\n各裝置上的本機資料不受影響。")) {
+        return;
+      }
+      setBusy(true);
+      try {
+        await requestJson("/api/v1/auth/account", {
+          method: "DELETE",
+          headers: authHeaders(),
+        });
+        writeSession(null);
+        state.account = null;
+        state.devices = [];
+        alert("帳號已刪除。");
+        window.location.replace("/auth");
+      } catch (error) {
+        setNotice("error", "無法刪除帳號", error.message || String(error));
+      } finally {
+        setBusy(false);
+        render();
+      }
+    }
+
     function renderHeroBadge() {
       const badge = document.getElementById("heroBadge");
       if (!state.session || !state.session.token) {
@@ -901,7 +934,7 @@
         <md-list style="background: transparent; padding: 0;">
           ${identities.map((identity) => {
             const provider = identity.provider;
-            const icon = provider === "google" ? "mail" : "forum";
+            const icon = provider === "google" ? "mail" : provider === "apple" ? "phone_iphone" : "forum";
             return `
               <md-list-item style="--md-list-item-hover-state-layer-color: transparent;">
                 <span slot="headline">${escapeHtml(identity.display_name || providerLabel(identity.provider))}</span>
@@ -1055,12 +1088,14 @@
       const refreshButton = document.getElementById("refreshButton");
       const logoutButton = document.getElementById("logoutButton");
       const logoutAllButton = document.getElementById("logoutAllButton");
+      const deleteAccountButton = document.getElementById("deleteAccountButton");
 
       linkGoogleButton.disabled = state.busy || linkedProviders.has("google");
       linkDiscordButton.disabled = state.busy || linkedProviders.has("discord");
       refreshButton.disabled = state.busy;
       logoutButton.disabled = state.busy;
       logoutAllButton.disabled = state.busy;
+      deleteAccountButton.disabled = state.busy || !state.account;
 
       linkGoogleButton.textContent = linkedProviders.has("google") ? "Google 已連結" : "連結 Google";
       linkDiscordButton.textContent = linkedProviders.has("discord") ? "Discord 已連結" : "連結 Discord";
@@ -1090,6 +1125,7 @@
     document.getElementById("linkDiscordButton").addEventListener("click", () => startLink("discord"));
     document.getElementById("logoutButton").addEventListener("click", logoutCurrentDevice);
     document.getElementById("logoutAllButton").addEventListener("click", logoutAllDevices);
+    document.getElementById("deleteAccountButton").addEventListener("click", deleteAccount);
 
     // Dialog action listeners
     document.getElementById("confirmMergeButton").addEventListener("click", async () => {
