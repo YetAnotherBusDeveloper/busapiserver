@@ -88,7 +88,7 @@ App 推播（遠端行程、App 提醒）沿用既有的 `FCM_SERVICE_ACCOUNT_JS
 ## 遠端開始乘車追蹤
 
 1. Bot 列出 `can_start_trip` 的裝置，使用者選擇裝置、路線、上車與下車站。
-2. BusAPI 驗證站序（上車站必須在下車站之前，否則 422 `invalid_trip`）。同參數的未完成要求視為重複（不重複推播）；同一裝置較舊的未完成要求會被 `superseded`。
+2. BusAPI 驗證站序（上車站必須在下車站之前，否則 422 `invalid_trip`）。同方向重複的 `stopid` 與 Bot 選單一樣取第一站次。同參數且仍有效的未完成要求視為重複（不重複推播）；同一裝置較舊的未完成要求會被 `superseded`，已逾期的則維持 `expired`，即使背景工作還沒掃描。
 3. 有推播時，透過 FCM 送出高優先通知（`data.type=trip_request`、`request_id`、`link=/route/...&tripRequest=<id>`，同裝置以 collapse key 合併）。無推播時，`push_status=skipped:no_push_device`，等待 App 到前景拉取；拉取只會標記 `delivered`，並非同意啟動。
 4. 使用者**點通知或同意 App 內的詢問**後 App 回報 `opened`，開啟路線頁並啟動既有的背景乘車追蹤，成功回報 `started`，否則回報 `failed`（`permission_required`、`monitor_disabled`、`route_unavailable`、`unsupported`、`other`）或 `declined`（`user_declined`、`active_trip`）。
 5. 狀態以 `trip_request_status` 事件回傳給 Bot；逾時未處理變為 `expired`。

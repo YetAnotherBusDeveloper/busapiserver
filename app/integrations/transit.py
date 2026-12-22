@@ -114,7 +114,11 @@ def describe_stops(
     path = static_route["paths"].get(pathid)
     if path is None:
         raise IntegrationError(404, "path_not_found", "That direction does not exist on this route.")
-    stops_by_id = {str(stop["stopid"]): stop for stop in path["stops"]}
+    # The bot sends only a stop ID. On a loop its selector matches the
+    # first visit, and load_route_static returns stops in sequence order.
+    stops_by_id = {}
+    for stop in path["stops"]:
+        stops_by_id.setdefault(str(stop["stopid"]), stop)
     resolved = []
     for stopid in stopids:
         stop = stops_by_id.get(str(stopid))

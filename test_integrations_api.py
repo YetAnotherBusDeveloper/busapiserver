@@ -509,6 +509,18 @@ class TripRequestTests(IntegrationApiTestBase):
         self.assertEqual(self.create(device_id=bob_device).json()["code"], "device_not_found")
         self.assertEqual(self.create(device_id="abc").status_code, 404)
 
+    def test_repeated_stop_uses_first_occurrence_like_the_bot_selector(self) -> None:
+        # The selector sends just an ID for A in A -> B -> A -> C.
+        with get_connection(self.settings.db_path) as connection:
+            connection.execute(
+                "UPDATE stops SET stopid = '1001' WHERE routeid = 'TPE307' AND pathid = 0 AND seq = 3"
+            )
+            connection.commit()
+        response = self.create(dest_stopid="1002")
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()["board_stop"], {"stopid": "1001", "name": "板橋前站"})
+        self.assertEqual(self.create(board_stopid="1002", dest_stopid="1001").json()["code"], "invalid_trip")
+
     def test_other_devices_cannot_report_and_bob_cannot_read(self) -> None:
         request_id = self.create().json()["request_id"]
         response = self.client.post(
@@ -543,6 +555,22 @@ class TripRequestTests(IntegrationApiTestBase):
         kinds = [(event["payload"]["request_id"], event["payload"]["status"]) for event in lease_events(self.settings, client_id="discord-bot")]
         self.assertIn((first["request_id"], "superseded"), kinds)
         self.assertIn((second["request_id"], "expired"), kinds)
+
+    def test_replacement_before_sweep_preserves_expiry_and_emits_it_once(self) -> None:
+        first = self.create(ttl_seconds=60).json()
+        path = f"/api/v1/account/trip-requests/{first['request_id']}"
+        with patch("app.integrations.trips.now_seconds", return_value=first["expires_at"]):
+            self.assertTrue(self.create().json()["duplicate"])  # still open at the boundary
+        with patch("app.integrations.trips.now_seconds", return_value=first["expires_at"] + 1):
+            self.assertEqual(self.client.get(path, headers=self.bot(ALICE_DISCORD)).json()["status"], "expired")
+            replacement = self.create()
+            self.assertEqual(replacement.status_code, 201)
+            self.assertEqual(self.client.get(path, headers=self.bot(ALICE_DISCORD)).json()["status"], "expired")
+            self.assertEqual(expire_trip_requests(self.settings), 0)
+        [event] = lease_events(self.settings, client_id="discord-bot")
+        self.assertEqual(event["kind"], "trip_request_status")
+        self.assertEqual(event["payload"]["request_id"], first["request_id"])
+        self.assertEqual(event["payload"]["status"], "expired")
 
     def test_failure_reasons_are_normalized(self) -> None:
         request_id = self.create().json()["request_id"]

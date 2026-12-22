@@ -120,7 +120,6 @@ def create_trip_request(
             422, "invalid_trip", "The destination must come after the boarding stop on this direction."
         )
     ttl = max(60, min(ttl_seconds or settings.trip_request_ttl_seconds, _MAX_TTL_SECONDS))
-    now = now_seconds()
     request_id = new_public_id("trip")
     app_link = app_route_path(
         described["routeid"],
@@ -141,6 +140,7 @@ def create_trip_request(
     with get_connection(settings.app_db_path) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
+            now = now_seconds()
             duplicate = connection.execute(
                 f"""
                 SELECT * FROM trip_requests
@@ -167,7 +167,7 @@ def create_trip_request(
                 result["duplicate"] = True
                 return result
 
-            superseded = connection.execute(
+            previous = connection.execute(
                 f"""
                 SELECT * FROM trip_requests
                 WHERE account_id = ? AND target_device_id = ?
@@ -175,12 +175,14 @@ def create_trip_request(
                 """,
                 (actor.account_id, device_id, *OPEN_STATUSES),
             ).fetchall()
-            for old in superseded:
+            for old in previous:
+                # The expiry sweep may not have run since the TTL elapsed.
+                status = "expired" if int(old["expires_at"]) < now else "superseded"
                 connection.execute(
-                    "UPDATE trip_requests SET status = 'superseded', updated_at = ? WHERE id = ?",
-                    (now, old["id"]),
+                    "UPDATE trip_requests SET status = ?, updated_at = ? WHERE id = ?",
+                    (status, now, old["id"]),
                 )
-                _enqueue_status_event(connection, old, "superseded")
+                _enqueue_status_event(connection, old, status)
 
             connection.execute(
                 """
@@ -210,7 +212,7 @@ def create_trip_request(
         except Exception:
             connection.rollback()
             raise
-    if superseded:
+    if previous:
         notify_new_events()
 
     route_label = described["route_name"]
