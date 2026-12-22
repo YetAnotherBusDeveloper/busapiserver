@@ -15,7 +15,7 @@ import httpx
 
 from app.auth_service import AuthPrincipal
 from app.cluster.config import ClusterConfig
-from app.cluster.internal import FORWARDED_BY_HEADER, INTERNAL_TOKEN_HEADER
+from app.cluster.internal import INTERNAL_TOKEN_HEADER
 from app.logging_utils import get_logger
 
 LOGGER = get_logger("cluster.primary")
@@ -71,10 +71,7 @@ class PrimaryClient:
         )
 
     def internal_headers(self) -> dict[str, str]:
-        return {
-            INTERNAL_TOKEN_HEADER: self._config.internal_token,
-            FORWARDED_BY_HEADER: self._config.node_id,
-        }
+        return {INTERNAL_TOKEN_HEADER: self._config.internal_token}
 
     def _client_kwargs(self) -> dict[str, Any]:
         return {

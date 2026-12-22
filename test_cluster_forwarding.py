@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import unquote
 
 import httpx
 from fastapi.testclient import TestClient
@@ -70,6 +71,40 @@ class ForwardingTests(unittest.TestCase):
     def tearDown(self) -> None:
         reset_rate_limit_state()
         self._tmp.cleanup()
+
+    def test_ambiguous_paths_are_rejected_before_forwarding(self) -> None:
+        harness = ReplicaHarness(self.root, lambda request: httpx.Response(200))
+        harness.primary_up()
+
+        # Deliver the ASGI scope directly: an HTTP client's URL parser may
+        # remove literal dot segments before the application sees them.
+        async def ingress(scope, receive, send):
+            scope.update(raw_path=raw_path, path=unquote(raw_path))
+            await harness.app(scope, receive, send)
+
+        client = TestClient(ingress, follow_redirects=False)
+        for suffix in (
+            b".", b"../me", b"%2e/me", b".%2E/me", b"%2e%2e%2fme",
+            b"other%5C..%5Cme", b"%252e%252e/me", b"me%00", b"me%0a",
+        ):
+            raw_path = b"/api/v1/auth/" + suffix
+            with self.subTest(suffix=suffix):
+                self.assertEqual(client.get("/").status_code, 400)
+        self.assertEqual(harness.calls, [])
+
+    def test_forwarding_uses_the_classified_path_not_raw_path(self) -> None:
+        harness = ReplicaHarness(self.root, lambda request: httpx.Response(200))
+        harness.primary_up()
+        path = "/api/v1/account/sync/台北.v2?#%"
+
+        async def ingress(scope, receive, send):
+            scope.update(raw_path=b"/unrelated", path=path)
+            await harness.app(scope, receive, send)
+
+        response = TestClient(ingress).get("/?x=1&x=2&next=..%2Fhere")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(harness.calls[0].url.path, path)
+        self.assertEqual(harness.calls[0].url.query, b"x=1&x=2&next=..%2Fhere")
 
     def test_forwarded_request_and_response_are_preserved(self) -> None:
         def handler(request):
@@ -333,6 +368,39 @@ class PrimarySideTests(unittest.TestCase):
         self.assertEqual(ok.status_code, 200)
         self.assertEqual(ok.json()["role"], "primary")
         self.assertEqual(ok.headers["x-yabus-served-by"], "p1")
+
+    def test_forwarded_requests_cannot_authorize_internal_endpoints(self) -> None:
+        # Even if an intermediary rewrites the path, a user forward isn't a
+        # node-to-node RPC. Use the real forwarding headers, not a guessed set.
+        harness = ReplicaHarness(self.root / "replica", lambda request: httpx.Response(200))
+        harness.client.get("/api/v1/auth/me")
+        response = self.client.get("/internal/v1/status", headers=harness.calls[0].headers)
+        self.assertEqual(response.status_code, 404)
+
+    def test_mcp_guard_counts_each_forwarded_peer_not_the_replica(self) -> None:
+        root = self.root / "replica"
+        settings = make_settings(root)
+        config = replica_config(root)
+        replica = create_app(settings, cluster_config=config)
+        replica.state.cluster = ClusterRuntime(
+            settings, config, start_workers=False,
+            async_transport=httpx.ASGITransport(app=self.app, client=("10.0.0.5", 8000)),
+        )
+        # Malformed registration is counted by the real guard but creates
+        # no client. Changing untrusted headers cannot reset that counter.
+        def register(app, ip, claimed):
+            client = TestClient(app, client=(ip, 1234))
+            return client.post(
+                "/register", content=b"not json",
+                headers={"cf-connecting-ip": claimed, "x-yabus-client-ip": claimed},
+            ).status_code
+
+        for i in range(1, 12):
+            self.assertEqual(register(replica, f"192.0.2.{i}", "192.0.2.50"), 400)
+        for app, ip in ((replica, "192.0.2.80"), (self.app, "192.0.2.90")):
+            with self.subTest(peer=ip):
+                results = [register(app, ip, f"198.51.100.{i}") for i in range(1, 12)]
+                self.assertEqual(results, [400] * 10 + [429])
 
     def test_introspection(self) -> None:
         headers = {"x-yabus-internal-token": INTERNAL_TOKEN}

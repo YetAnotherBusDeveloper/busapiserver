@@ -273,7 +273,8 @@ REPLICA_SYNC_INTERVAL=300
 - replica 轉送請求時保留 method、路徑、query、body、`Authorization`、Cookie 與其他標頭，並加上 `x-yabus-internal-token`、`x-yabus-forwarded-by`、`X-Forwarded-Host/Proto`（以及原本沒有時的 `CF-Connecting-IP`）。primary 用常數時間比對權杖，通過後還原原始 Host／scheme，並在回應加上 `x-yabus-served-by`。回應的狀態碼、`Set-Cookie`、`Location`（不跟隨 redirect）與其他標頭原樣傳回。
 - 轉送用的 HTTP client 不保存 cookie、不讀取系統 proxy 設定、不跟隨 redirect；body 上限 `PRIMARY_FORWARD_MAX_BODY_BYTES`。
 - 任何節點都會先移除外部請求帶的 `x-yabus-*` 標頭；replica 收到帶 `x-yabus-forwarded-by` 的請求一律回 `508 forwarding_loop_detected`。
-- `/internal/v1/*` 只在 primary、且帶正確內部權杖時存在，其餘情況回 404。
+- replica 在分類前拒絕 `.`、`..` 路徑段與不明確的編碼，轉送時只使用已驗證的路徑。`/internal/v1/*` 只接受帶正確內部權杖、且**不帶** `x-yabus-forwarded-by` 的節點請求。轉送的使用者請求即使被中間的 proxy 改寫，也沒有內部 API 權限。
+- MCP 限流依連線來源 IP 計算。replica 將 ASGI 的來源位址放在 `x-yabus-client-ip`，primary 只接受已驗證的 replica 所轉送的位址，不以使用者傳入的 IP 標頭分桶。若前方另有反向代理，請只信任實際的代理位址。
 
 ### 哪些請求會轉送給 primary
 
@@ -336,7 +337,7 @@ python -m app.supervisor -- uvicorn app.main:app --host 127.0.0.1 --port 8000
 
 - 速率限制與即時資料快取是各節點各自的記憶體狀態：N 個節點時，單一用戶端可用的總額度約為 N 倍，TDX 即時請求量也約為 N 倍，請依 TDX 點數預算決定節點數。
 - primary 是單點：primary 停機期間無法登入、同步收藏、送出回饋或使用個人 MCP（公開功能不受影響）。
-- 既有行為未變更：primary 的每週靜態同步仍以改名方式替換 `bus.db`，且不會保留 primary 自己學到的 `source='eta'` 旅行時間（replica 會保留自己的）；MCP guard 的速率限制以連線 IP 計算。
+- 既有行為未變更：primary 的每週靜態同步仍以改名方式替換 `bus.db`，且不會保留 primary 自己學到的 `source='eta'` 旅行時間（replica 會保留自己的）。
 - replica 的 `/api/v1/admin/eta-observations` 需要 primary 可連線才能驗證管理員。
 
 ## YaBus 宣傳首頁

@@ -142,7 +142,7 @@ class FakePrimaryClient:
         self._token = token
 
     def internal_headers(self) -> dict[str, str]:
-        return {"x-yabus-internal-token": self._token, "x-yabus-forwarded-by": "r1"}
+        return {"x-yabus-internal-token": self._token}
 
     def get_sync(self) -> httpx.Client:
         return self._client
