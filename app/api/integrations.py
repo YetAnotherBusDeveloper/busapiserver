@@ -28,9 +28,10 @@ from app.integrations.links import (
     SCOPE_REMINDERS_WRITE,
     SCOPE_TRIPS_WRITE,
 )
-from app.rate_limit import enforce_rate_limit
+from app.rate_limit import check_rate_limit, enforce_rate_limit, service_rate_limit_key
 
-router = APIRouter(tags=["integrations"], dependencies=[Depends(enforce_rate_limit)])
+router = APIRouter(tags=["integrations"])
+account_router = APIRouter(dependencies=[Depends(enforce_rate_limit)])
 
 
 def _no_store(response: Response) -> None:
@@ -42,6 +43,21 @@ class _Strict(BaseModel):
 
 
 # --- service-only: the Discord bot --------------------------------------------
+
+
+def _service_client(request: Request) -> str:
+    # Only authenticated bots get the per-subject and outbox budgets below.
+    try:
+        return require_service_client(request)
+    except IntegrationError:
+        enforce_rate_limit(request)
+        raise
+
+
+def _link_subject(client_id: str, discord_user_id: str) -> str:
+    # These calls act on the body subject, not X-YABus-Discord-User.
+    check_rate_limit(service_rate_limit_key(client_id, discord_user_id), "global")
+    return links_service.normalize_discord_user_id(discord_user_id)
 
 
 class LinkRequestBody(_Strict):
@@ -65,24 +81,26 @@ class AckBody(_Strict):
 
 
 @router.post("/api/v1/integrations/discord/link-requests")
-def discord_link_request(request: Request, response: Response, body: LinkRequestBody) -> dict[str, Any]:
-    client_id = require_service_client(request)
+def discord_link_request(
+    request: Request, response: Response, body: LinkRequestBody, client_id: str = Depends(_service_client),
+) -> dict[str, Any]:
     _no_store(response)
     return links_service.create_link_request(
         request.app.state.settings,
         client_id=client_id,
-        external_user_id=links_service.normalize_discord_user_id(body.discord_user_id),
+        external_user_id=_link_subject(client_id, body.discord_user_id),
         external_name=body.discord_name,
     )
 
 
 @router.post("/api/v1/integrations/discord/unlink")
-def discord_unlink(request: Request, body: UnlinkBody) -> dict[str, Any]:
-    client_id = require_service_client(request)
+def discord_unlink(
+    request: Request, body: UnlinkBody, client_id: str = Depends(_service_client),
+) -> dict[str, Any]:
     revoked = links_service.revoke_external_link(
         request.app.state.settings,
         client_id=client_id,
-        external_user_id=links_service.normalize_discord_user_id(body.discord_user_id),
+        external_user_id=_link_subject(client_id, body.discord_user_id),
     )
     return {"ok": True, "revoked": revoked}
 
@@ -93,8 +111,9 @@ def discord_events(
     response: Response,
     wait: float = Query(default=0, ge=0, le=events_service.MAX_WAIT_SECONDS),
     limit: int = Query(default=50, ge=1, le=100),
+    client_id: str = Depends(_service_client),
 ) -> dict[str, Any]:
-    client_id = require_service_client(request)
+    check_rate_limit(service_rate_limit_key(client_id), "events:lease")
     _no_store(response)
     return {
         "events": events_service.lease_events(
@@ -105,8 +124,10 @@ def discord_events(
 
 
 @router.post("/api/v1/integrations/discord/events/ack")
-def discord_events_ack(request: Request, body: AckBody) -> dict[str, Any]:
-    client_id = require_service_client(request)
+def discord_events_ack(
+    request: Request, body: AckBody, client_id: str = Depends(_service_client),
+) -> dict[str, Any]:
+    check_rate_limit(service_rate_limit_key(client_id), "events:ack")
     counts = events_service.ack_events(
         request.app.state.settings,
         client_id=client_id,
@@ -119,7 +140,7 @@ def discord_events_ack(request: Request, body: AckBody) -> dict[str, Any]:
 # --- link status and management --------------------------------------------------
 
 
-@router.get("/api/v1/account/integrations/status")
+@account_router.get("/api/v1/account/integrations/status")
 def integration_status(request: Request, response: Response) -> dict[str, Any]:
     """For the bot: is this Discord user linked, and to whom (display only)."""
     actor = require_actor(request)
@@ -148,14 +169,14 @@ class LinkCodeBody(_Strict):
     code: str = Field(min_length=1, max_length=200)
 
 
-@router.get("/api/v1/account/integrations/links")
+@account_router.get("/api/v1/account/integrations/links")
 def account_links(request: Request, response: Response) -> dict[str, Any]:
     actor = require_device(request)
     _no_store(response)
     return {"links": links_service.list_links_for_account(request.app.state.settings, account_id=actor.account_id)}
 
 
-@router.delete("/api/v1/account/integrations/links/{link_id}")
+@account_router.delete("/api/v1/account/integrations/links/{link_id}")
 def account_link_revoke(request: Request, link_id: int) -> dict[str, Any]:
     actor = require_device(request)
     if not links_service.revoke_link(request.app.state.settings, account_id=actor.account_id, link_id=link_id):
@@ -163,7 +184,7 @@ def account_link_revoke(request: Request, link_id: int) -> dict[str, Any]:
     return {"ok": True}
 
 
-@router.post("/api/v1/account/integrations/link-requests/preview")
+@account_router.post("/api/v1/account/integrations/link-requests/preview")
 def account_link_preview(request: Request, response: Response, body: LinkCodeBody) -> dict[str, Any]:
     actor = require_device(request)
     _no_store(response)
@@ -172,7 +193,7 @@ def account_link_preview(request: Request, response: Response, body: LinkCodeBod
     )
 
 
-@router.post("/api/v1/account/integrations/link-requests/approve")
+@account_router.post("/api/v1/account/integrations/link-requests/approve")
 def account_link_approve(request: Request, response: Response, body: LinkCodeBody) -> dict[str, Any]:
     actor = require_device(request)
     _no_store(response)
@@ -185,7 +206,7 @@ def account_link_approve(request: Request, response: Response, body: LinkCodeBod
 # --- favorites (read-only view of the cloud-synced document) ----------------------
 
 
-@router.get("/api/v1/account/favorites")
+@account_router.get("/api/v1/account/favorites")
 def account_favorites(request: Request, response: Response) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_FAVORITES_READ)
     _no_store(response)
@@ -219,7 +240,7 @@ class ForegroundTripBody(_Strict):
     enabled: StrictBool
 
 
-@router.get("/api/v1/account/devices/targets")
+@account_router.get("/api/v1/account/devices/targets")
 def device_targets(request: Request, response: Response) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_DEVICES_READ)
     _no_store(response)
@@ -230,7 +251,7 @@ def device_targets(request: Request, response: Response) -> dict[str, Any]:
     }
 
 
-@router.put("/api/v1/account/devices/current/foreground-trip")
+@account_router.put("/api/v1/account/devices/current/foreground-trip")
 def set_current_device_foreground_trip(request: Request, body: ForegroundTripBody) -> dict[str, Any]:
     actor = require_device(request)
     return devices_service.set_foreground_trip(
@@ -243,7 +264,7 @@ def set_current_device_foreground_trip(request: Request, body: ForegroundTripBod
     )
 
 
-@router.put("/api/v1/account/devices/current/push")
+@account_router.put("/api/v1/account/devices/current/push")
 def register_current_device_push(request: Request, body: PushRegistrationBody) -> dict[str, Any]:
     actor = require_device(request)
     return devices_service.register_device_push(
@@ -256,7 +277,7 @@ def register_current_device_push(request: Request, body: PushRegistrationBody) -
     )
 
 
-@router.delete("/api/v1/account/devices/current/push")
+@account_router.delete("/api/v1/account/devices/current/push")
 def unregister_current_device_push(request: Request) -> dict[str, Any]:
     actor = require_device(request)
     removed = devices_service.unregister_device_push(
@@ -289,7 +310,7 @@ def _device_id(value: str) -> int:
         raise IntegrationError(404, "device_not_found", "That device is not signed in to this account.") from None
 
 
-@router.post("/api/v1/account/trip-requests")
+@account_router.post("/api/v1/account/trip-requests")
 def create_trip_request(request: Request, response: Response, body: TripRequestBody) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_TRIPS_WRITE)
     _no_store(response)
@@ -307,7 +328,7 @@ def create_trip_request(request: Request, response: Response, body: TripRequestB
     return result
 
 
-@router.get("/api/v1/account/trip-requests")
+@account_router.get("/api/v1/account/trip-requests")
 def list_trip_requests(
     request: Request, response: Response, limit: int = Query(default=10, ge=1, le=50)
 ) -> dict[str, Any]:
@@ -320,7 +341,7 @@ def list_trip_requests(
     }
 
 
-@router.get("/api/v1/account/trip-requests/pending")
+@account_router.get("/api/v1/account/trip-requests/pending")
 def pending_trip_requests(request: Request, response: Response) -> dict[str, Any]:
     actor = require_device(request)
     _no_store(response)
@@ -331,7 +352,7 @@ def pending_trip_requests(request: Request, response: Response) -> dict[str, Any
     }
 
 
-@router.get("/api/v1/account/trip-requests/{request_id}")
+@account_router.get("/api/v1/account/trip-requests/{request_id}")
 def get_trip_request(request: Request, response: Response, request_id: str) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_TRIPS_WRITE)
     _no_store(response)
@@ -340,7 +361,7 @@ def get_trip_request(request: Request, response: Response, request_id: str) -> d
     )
 
 
-@router.post("/api/v1/account/trip-requests/{request_id}/status")
+@account_router.post("/api/v1/account/trip-requests/{request_id}/status")
 def report_trip_request_status(request: Request, request_id: str, body: TripStatusBody) -> dict[str, Any]:
     actor = require_device(request)
     return trips_service.report_device_status(
@@ -352,7 +373,7 @@ def report_trip_request_status(request: Request, request_id: str, body: TripStat
     )
 
 
-@router.post("/api/v1/account/trip-requests/{request_id}/cancel")
+@account_router.post("/api/v1/account/trip-requests/{request_id}/cancel")
 def cancel_trip_request(request: Request, request_id: str) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_TRIPS_WRITE)
     return trips_service.cancel_trip_request(
@@ -379,14 +400,14 @@ class ReminderUpdateBody(_Strict):
     channels: list[str] | None = Field(default=None, min_length=1, max_length=2)
 
 
-@router.get("/api/v1/account/reminders")
+@account_router.get("/api/v1/account/reminders")
 def list_reminders(request: Request, response: Response) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_REMINDERS_WRITE)
     _no_store(response)
     return {"reminders": reminders_service.list_reminders(request.app.state.settings, account_id=actor.account_id)}
 
 
-@router.post("/api/v1/account/reminders", status_code=201)
+@account_router.post("/api/v1/account/reminders", status_code=201)
 def create_reminder(request: Request, response: Response, body: ReminderCreateBody) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_REMINDERS_WRITE)
     _no_store(response)
@@ -395,7 +416,7 @@ def create_reminder(request: Request, response: Response, body: ReminderCreateBo
     )
 
 
-@router.patch("/api/v1/account/reminders/{reminder_id}")
+@account_router.patch("/api/v1/account/reminders/{reminder_id}")
 def update_reminder(request: Request, reminder_id: str, body: ReminderUpdateBody) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_REMINDERS_WRITE)
     return reminders_service.update_reminder(
@@ -406,10 +427,13 @@ def update_reminder(request: Request, reminder_id: str, body: ReminderUpdateBody
     )
 
 
-@router.delete("/api/v1/account/reminders/{reminder_id}")
+@account_router.delete("/api/v1/account/reminders/{reminder_id}")
 def delete_reminder(request: Request, reminder_id: str) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_REMINDERS_WRITE)
     reminders_service.delete_reminder(
         request.app.state.settings, account_id=actor.account_id, reminder_id=reminder_id
     )
     return {"ok": True}
+
+
+router.include_router(account_router)

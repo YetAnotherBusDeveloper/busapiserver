@@ -36,7 +36,7 @@ from app.integrations.reminders import TAIPEI, estimate_for_stop, evaluate_remin
 from app.integrations.service_auth import hash_service_token
 from app.integrations.transit import app_route_key, app_route_path, app_stop_id
 from app.integrations.trips import expire_trip_requests
-from app.rate_limit import request_rate_limit_key, reset_rate_limit_state
+from app.rate_limit import RATE_LIMIT_REQUESTS, check_rate_limit, request_rate_limit_key, reset_rate_limit_state
 from app.sync_realtime import RealtimeService
 from app.tdx_client import TDXJSONResponse
 from test_account_sync_api import _settings
@@ -324,6 +324,57 @@ class ServiceAuthAndLinkingTests(IntegrationApiTestBase):
         request.headers = {"x-yabus-service-token": "wrong"}
         request.state = SimpleNamespace()
         self.assertEqual(request_rate_limit_key(request), "ip:10.0.0.1")
+
+    def test_link_traffic_does_not_exhaust_event_lease_or_ack_budgets(self) -> None:
+        root = "/api/v1/integrations/discord"
+        with self.client as client:
+            self.assertEqual(client.get(f"{root}/events", headers=self.bot()).status_code, 200)
+            for n in range(RATE_LIMIT_REQUESTS):
+                response = client.post(
+                    f"{root}/link-requests", headers=self.bot(), json={"discord_user_id": str(10000 + n)},
+                )
+                self.assertEqual(response.status_code, 200)
+            self.assertEqual(client.post(f"{root}/events/ack", headers=self.bot(), json={}).status_code, 200)
+            self.assertEqual(client.get(f"{root}/events", headers=self.bot()).status_code, 200)
+
+    def test_link_and_unlink_use_the_body_subjects_account_budget(self) -> None:
+        root = "/api/v1/integrations/discord"
+        for _ in range(RATE_LIMIT_REQUESTS - 1):
+            check_rate_limit(f"svc:discord-bot:{ALICE_DISCORD}", "global")
+        alice = {"discord_user_id": ALICE_DISCORD}
+        # An acting header cannot change the subject of this service operation.
+        self.assertEqual(self.client.post(
+            f"{root}/link-requests", headers=self.bot(MALLORY_DISCORD), json=alice,
+        ).status_code, 200)
+        blocked = self.client.post(f"{root}/unlink", headers=self.bot(), json=alice)
+        self.assertEqual(blocked.status_code, 429)
+        self.assertIn("retry-after", blocked.headers)
+        self.assertEqual(self.client.get(
+            "/api/v1/account/reminders", headers=self.bot(ALICE_DISCORD),
+        ).status_code, 429)
+        self.assertEqual(self.client.post(
+            f"{root}/unlink", headers=self.bot(), json={"discord_user_id": MALLORY_DISCORD},
+        ).status_code, 200)
+
+    def test_service_poll_and_ack_are_separately_capped_regardless_of_acting_header(self) -> None:
+        path = "/api/v1/integrations/discord/events"
+        with self.client as client:
+            for _ in range(RATE_LIMIT_REQUESTS):
+                self.assertEqual(client.get(path, headers=self.bot()).status_code, 200)
+            self.assertEqual(client.get(path, headers=self.bot(ALICE_DISCORD)).status_code, 429)
+            for _ in range(RATE_LIMIT_REQUESTS):
+                self.assertEqual(client.post(f"{path}/ack", headers=self.bot(), json={}).status_code, 200)
+            self.assertEqual(client.post(f"{path}/ack", headers=self.bot(ALICE_DISCORD), json={}).status_code, 429)
+
+    def test_invalid_service_credentials_still_consume_the_normal_ip_budget(self) -> None:
+        ip = "192.0.2.5"
+        for _ in range(RATE_LIMIT_REQUESTS - 1):
+            check_rate_limit(f"ip:{ip}", "global")
+        headers = {**self.bot(ALICE_DISCORD), "X-YABus-Service-Token": "wrong", "CF-Connecting-IP": ip}
+        path = "/api/v1/integrations/discord/events"
+        self.assertEqual(self.client.get(path, headers=headers).status_code, 401)
+        self.assertEqual(self.client.post(f"{path}/ack", headers=headers, json={}).status_code, 429)
+        self.assertEqual(self.client.get(path, headers={**self.bot(), "CF-Connecting-IP": ip}).status_code, 200)
 
 
 class ForegroundTripTests(IntegrationApiTestBase):

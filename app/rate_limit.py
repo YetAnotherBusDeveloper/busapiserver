@@ -129,7 +129,7 @@ def request_rate_limit_key(request: Request) -> str:
     pool them together. Endpoints that need a bucket of their own (a polling
     map, say) reuse this key with a different bucket name.
     """
-    service_key = _service_rate_limit_key(request)
+    service_key = _request_service_key(request)
     if service_key is not None:
         return service_key
     principal = _authenticate_request(request)
@@ -138,7 +138,15 @@ def request_rate_limit_key(request: Request) -> str:
     return f"user:{principal.account_id}"
 
 
-def _service_rate_limit_key(request: Request) -> str | None:
+def service_rate_limit_key(client_id: str, acting_user: str | None = None) -> str:
+    """Shared key for an authenticated service's header or link-body subject."""
+    acting = (acting_user or "").strip()
+    if not acting.isdigit() or len(acting) > 21 or acting.startswith("0"):
+        acting = "-"
+    return f"svc:{client_id}:{acting}"
+
+
+def _request_service_key(request: Request) -> str | None:
     """A first-party service (the Discord bot) serves many people from one
     address; budget it per person it acts for instead of pooling everyone
     behind its IP. Only a valid service token earns this (config-only check,
@@ -156,10 +164,7 @@ def _service_rate_limit_key(request: Request) -> str | None:
     client_id = authenticate_service_token(settings, token)
     if client_id is None:
         return None
-    acting = (request.headers.get(DISCORD_USER_HEADER) or "").strip()
-    if not acting.isdigit() or len(acting) > 21:
-        acting = "-"
-    return f"svc:{client_id}:{acting}"
+    return service_rate_limit_key(client_id, request.headers.get(DISCORD_USER_HEADER))
 
 
 def enforce_rate_limit(request: Request) -> None:

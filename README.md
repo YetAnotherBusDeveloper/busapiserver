@@ -968,7 +968,7 @@ base64(snowflake).base64(timestamp).random_secret
 
 伺服器只保存 `sha256(token)`，不會保存原始 token。每個裝置只有一個有效 token；同一裝置重新登入會撤銷該裝置先前的 token。
 
-全域速率限制（涵蓋所有 API 端點，非個別端點各自計算）：
+一般 API 共用全域速率限制，非個別端點各自計算：
 
 ```text
 已登入：每帳號 ID 每 60 秒最多 60 次請求
@@ -977,7 +977,10 @@ base64(snowflake).base64(timestamp).random_secret
 
 超過限制會回傳 `429`，並附上 `Retry-After` 標頭。
 
-唯一的例外是全公車地圖 `/api/v1/cities/{city}/buses`：地圖每 15 秒左右輪詢一次，
+[Discord Bot](DISCORD_BOT.md) 通過服務認證後，帳號操作與連結請求按 Discord 使用者計算；
+事件租用與 ACK 各有獨立服務額度（各 60 次／60 秒）。
+
+全公車地圖 `/api/v1/cities/{city}/buses` 每 15 秒左右輪詢一次，
 若計入全域額度會吃掉其他功能的配額，因此它有自己的 `city-buses` 額度
 （預設每 60 秒 30 次，`CITY_BUSES_RATE_LIMIT_REQUESTS` 可調），不佔用上面的 60 次。
 
