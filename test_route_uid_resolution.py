@@ -424,6 +424,24 @@ class TdxRouteUidOutboundTests(_IndexTestCase):
         self.assertEqual(len(captured), 1)
         self.assertEqual(captured[0]["$filter"], "RouteUID eq 'TPE10132'")
 
+    def test_near_stop_batch_follows_the_same_filter_choice(self) -> None:
+        _seed_taipei_234(self.db_path)
+        reset_route_alias_cache()
+        requests: list[tuple[str, str]] = []
+
+        def fake_request(path, params=None, if_modified_since=None, allow_not_modified=False):
+            requests.append((path, params["$filter"]))
+            return SimpleNamespace(payload=[], status_code=200, last_modified=None, not_modified=False)
+
+        self.client._request_json_with_meta = fake_request
+        self.client.fetch_realtime_near_stop_batch("Taipei", ["TPE101320"])
+        self.client.fetch_realtime_near_stop_batch("Taichung", ["TXG1"])
+
+        self.assertEqual(requests, [
+            ("/v2/Bus/RealTimeNearStop/City/Taipei", "RouteUID eq 'TPE10132'"),
+            ("/v2/Bus/RealTimeNearStop/City/Taichung", "SubRouteUID eq 'TXG1'"),
+        ])
+
     def test_other_cities_keep_the_subroute_uid_filter(self) -> None:
         captured = self._capture_requests()
 

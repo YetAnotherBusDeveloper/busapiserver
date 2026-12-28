@@ -493,6 +493,29 @@ class TDXClient:
             if_modified_since=if_modified_since,
         )
 
+    def fetch_realtime_near_stop_batch(
+        self,
+        city: str,
+        routeids: Iterable[str],
+    ) -> TDXJSONResponse:
+        """Which stop each bus of the given routes last arrived at or left.
+
+        Unlike the ETA feed, 雙北 tag these rows with PlateNumb and
+        SubRouteUID, so they are the only source there that ties a vehicle to
+        a stop. ``GPSTime`` is the time of that stop event, not of the latest
+        position: a bus held between two stops keeps its old value.
+        """
+        if self._uses_routeuid_filter(city):
+            return self._fetch_subroute_batch(
+                self._bus_resource_path(city, "RealTimeNearStop"),
+                self._normalize_route_uids_for_city(city, routeids),
+                field="RouteUID",
+            )
+        return self._fetch_subroute_batch(
+            self._bus_resource_path(city, "RealTimeNearStop"),
+            self._normalize_routeids_for_city(city, routeids),
+        )
+
     def fetch_alerts(self, city: str) -> list[dict[str, Any]]:
         return self.fetch_paginated_items(self._bus_resource_path(city, "Alert"))
 

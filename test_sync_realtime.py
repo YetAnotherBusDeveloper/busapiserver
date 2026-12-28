@@ -33,6 +33,15 @@ class _FakeTDXClient:
     def __init__(self) -> None:
         self.eta_payload_by_route: dict[str, list[dict]] = {}
         self.buses_payload_by_route: dict[str, list[dict]] = {}
+        self.near_stop_payload_by_route: dict[str, list[dict]] = {}
+        self.near_stop_requests: list[tuple[str, list[str]]] = []
+
+    def fetch_realtime_near_stop_batch(self, city: str, routeids: list[str]) -> TDXJSONResponse:
+        self.near_stop_requests.append((city, list(routeids)))
+        payload: list[dict] = []
+        for routeid in routeids:
+            payload.extend(self.near_stop_payload_by_route.get(routeid, []))
+        return TDXJSONResponse(payload=payload, status_code=200, last_modified=None)
 
     def fetch_estimated_time_of_arrival_batch(
         self,
@@ -1717,6 +1726,204 @@ class RealtimeBackfillTests(unittest.TestCase):
             self.assertEqual(stop["buses"], [])
             self.assertEqual(stop["etas"], [])
             self.assertIsNone(stop["eta"])
+
+
+class NearStopPlateTests(unittest.TestCase):
+    """雙北 ETA rows name no vehicle; the plate comes from RealTimeNearStop."""
+
+    ROUTEID = "NWT157639"
+    BASE_TIME = 1_700_000_000.0
+
+    # Borrowed rather than inherited, so the backfill tests are not run twice.
+    _gps_time = RealtimeBackfillTests._gps_time
+    _seed_route = RealtimeBackfillTests._seed_route
+    _build_services = RealtimeBackfillTests._build_services
+    tearDown = RealtimeBackfillTests.tearDown
+
+    def setUp(self) -> None:
+        RealtimeBackfillTests.setUp(self)
+        self._seed_route(self.ROUTEID)
+
+    def _eta(self, stopid: str, seconds: int) -> dict:
+        # 雙北 shape: RouteUID and Direction, never a plate.
+        return {
+            "RouteUID": self.ROUTEID,
+            "Direction": 0,
+            "StopID": stopid,
+            "EstimateTime": seconds,
+            "StopStatus": 0,
+            "UpdateTime": self._gps_time(self.BASE_TIME),
+        }
+
+    def _near(self, plate: str, stopid: str, seq: int, event: int, *, age: float = 5, **extra) -> dict:
+        return {
+            "PlateNumb": plate,
+            "RouteUID": "NWT16591",
+            "SubRouteUID": self.ROUTEID,
+            "Direction": 0,
+            "StopID": stopid,
+            "StopSequence": seq,
+            "DutyStatus": 1,
+            "BusStatus": 0,
+            "A2EventType": event,
+            "GPSTime": self._gps_time(self.BASE_TIME - age),
+            "UpdateTime": self._gps_time(self.BASE_TIME),
+            **extra,
+        }
+
+    def _position(self, plate: str, *, age: float = 5) -> dict:
+        return {
+            "RouteUID": "NWT16591",
+            "SubRouteUID": self.ROUTEID,
+            "Direction": 0,
+            "PlateNumb": plate,
+            "BusPosition": {"PositionLat": 24.1003, "PositionLon": 120.6500},
+            "GPSTime": self._gps_time(self.BASE_TIME - age),
+        }
+
+    def _plates(self, *, mode: str = "single", routeid: str | None = None) -> dict[str, list[str]]:
+        routeid = routeid or self.ROUTEID
+        service, _ = self._build_services()
+        with patch("app.sync_realtime.time.time", return_value=self.BASE_TIME):
+            if mode == "single":
+                snapshot = service.get_snapshot(routeid, force_refresh=True)
+            elif mode == "batch":
+                snapshot = service.get_batch_snapshots([routeid])[routeid]
+            else:
+                snapshot = service._get_single_route_snapshot(
+                    routeid, service._load_static_route(routeid), force_refresh=True,
+                )
+        self.snapshot = snapshot
+        return {
+            stop["stopid"]: [bus["id"] for bus in stop["buses"]]
+            for path in snapshot["paths"]
+            for stop in path["stops"]
+            if stop["buses"]
+        }
+
+    def test_bus_is_named_on_the_stop_it_is_at_or_heading_for(self) -> None:
+        self.client.eta_payload_by_route[self.ROUTEID] = [
+            self._eta("STOP1", 900), self._eta("STOP2", 0), self._eta("STOP3", 120),
+        ]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [
+            self._near("EAL-3008", "STOP2", 2, 1),   # at STOP2, whose ETA agrees
+            self._near("KKA-8001", "STOP1", 1, 0),   # left STOP1
+        ]
+        for mode in ("single", "batch", "fallback"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self._plates(mode=mode), {"STOP2": ["EAL-3008", "KKA-8001"]})
+                stop = next(s for s in self.snapshot["paths"][0]["stops"] if s["stopid"] == "STOP2")
+                self.assertEqual(
+                    stop["buses"][0], {"id": "EAL-3008", "type": "normal", "source": "tdx"},
+                )
+                # The ETA itself is still the feed's, and still names nobody.
+                self.assertEqual((stop["eta"], [eta["plate"] for eta in stop["etas"]]), (0, [None]))
+
+    def test_stale_arrived_flag_yields_to_the_stops_own_eta(self) -> None:
+        # Still flagged "arrived" at STOP1, but STOP1 already shows the next bus.
+        self.client.eta_payload_by_route[self.ROUTEID] = [
+            self._eta("STOP1", 893), self._eta("STOP2", 11),
+        ]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [
+            self._near("KKA-0160", "STOP1", 1, 1, age=28),
+        ]
+        self.assertEqual(self._plates(), {"STOP2": ["KKA-0160"]})
+
+    def test_arrived_flag_without_an_eta_is_believed_only_while_recent(self) -> None:
+        self.client.eta_payload_by_route[self.ROUTEID] = [self._eta("STOP3", 300)]
+        self.client.buses_payload_by_route[self.ROUTEID] = [self._position("OLD-0001")]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [
+            self._near("NEW-0001", "STOP1", 1, 1, age=30),
+            self._near("OLD-0001", "STOP1", 1, 1, age=31),
+            self._near("OLD-0000", "STOP1", 1, 1, age=200),
+        ]
+        self.client.buses_payload_by_route[self.ROUTEID].append(self._position("OLD-0000"))
+        self.assertEqual(
+            self._plates(), {"STOP1": ["NEW-0001"], "STOP2": ["OLD-0000", "OLD-0001"]},
+        )
+        # A stop that exists only because a bus is on it must not age the route.
+        self.assertFalse(self.snapshot["stale"])
+
+    def test_bus_is_dropped_once_nothing_has_been_heard_from_it(self) -> None:
+        self.client.eta_payload_by_route[self.ROUTEID] = [self._eta("STOP2", 60)]
+        self.client.buses_payload_by_route[self.ROUTEID] = [
+            self._position("MOVING-1", age=90),
+            self._position("GHOST-01", age=91),
+        ]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [
+            # Held between two stops: the event is old, the position is not.
+            self._near("MOVING-1", "STOP1", 1, 0, age=400),
+            self._near("GHOST-01", "STOP1", 1, 0, age=400),
+            self._near("NO-GPS-1", "STOP1", 1, 0, age=91),
+        ]
+        self.assertEqual(self._plates(), {"STOP2": ["MOVING-1"]})
+
+    def test_rows_that_cannot_be_placed_are_left_out(self) -> None:
+        self.client.eta_payload_by_route[self.ROUTEID] = [self._eta("STOP2", 60)]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [
+            self._near("ENDED-01", "STOP3", 3, 0),                 # left the last stop
+            self._near("OFFDUTY1", "STOP1", 1, 0, DutyStatus=2),
+            self._near("UNKNOWN1", "NOPE", 1, 0),
+            self._near("RETURN-1", "STOP1", 1, 0, Direction=1),    # no such path
+            self._near("-1", "STOP1", 1, 0),
+        ]
+        self.assertEqual(self._plates(), {})
+
+    def test_last_stop_keeps_a_bus_that_is_still_there(self) -> None:
+        self.client.eta_payload_by_route[self.ROUTEID] = [self._eta("STOP3", 0)]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [self._near("EAL-1295", "STOP3", 3, 1)]
+        self.assertEqual(self._plates(), {"STOP3": ["EAL-1295"]})
+
+    def test_newest_event_wins_and_a_plate_is_listed_once(self) -> None:
+        self.client.eta_payload_by_route[self.ROUTEID] = [self._eta("STOP2", 60), self._eta("STOP3", 200)]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [
+            self._near("EAL-3008", "STOP2", 2, 0, age=5),
+            self._near("EAL-3008", "STOP1", 1, 0, age=70),
+        ]
+        self.assertEqual(self._plates(), {"STOP3": ["EAL-3008"]})
+
+    def test_feed_sequence_is_ignored_where_the_path_disagrees(self) -> None:
+        self.client.eta_payload_by_route[self.ROUTEID] = [self._eta("STOP2", 60)]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [self._near("EAL-3008", "STOP1", 2, 0)]
+        self.assertEqual(self._plates(), {"STOP2": ["EAL-3008"]})
+
+    def test_only_rows_of_the_requested_route_are_used(self) -> None:
+        self.client.eta_payload_by_route[self.ROUTEID] = [self._eta("STOP2", 60)]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [
+            self._near("VARIANT1", "STOP1", 1, 0, SubRouteUID="NWT159336"),
+        ]
+        self.assertEqual(self._plates(), {})
+
+    def test_cities_whose_eta_names_the_vehicle_are_not_asked(self) -> None:
+        self.client.eta_payload_by_route["TXG307"] = [
+            dict(self._eta("STOP2", 60), RouteUID="TXG307", SubRouteUID="TXG307", PlateNumb="AAA-1234"),
+        ]
+        self.client.near_stop_payload_by_route["TXG307"] = [
+            self._near("ZZZ-9999", "STOP1", 1, 0, SubRouteUID="TXG307"),
+        ]
+        for mode in ("single", "batch", "fallback"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self._plates(mode=mode, routeid="TXG307"), {"STOP2": ["AAA-1234"]})
+        self.assertEqual(self.client.near_stop_requests, [])
+
+    def test_empty_city_list_turns_it_off(self) -> None:
+        import dataclasses
+
+        self.settings = dataclasses.replace(self.settings, tdx_near_stop_cities=())
+        self.client.eta_payload_by_route[self.ROUTEID] = [self._eta("STOP2", 60)]
+        self.client.near_stop_payload_by_route[self.ROUTEID] = [self._near("EAL-3008", "STOP1", 1, 0)]
+        self.assertEqual(self._plates(), {})
+        self.assertEqual(self.client.near_stop_requests, [])
+
+    def test_near_stop_failure_costs_the_plates_not_the_eta(self) -> None:
+        self.client.eta_payload_by_route[self.ROUTEID] = [self._eta("STOP2", 60)]
+        for mode in ("single", "batch", "fallback"):
+            with self.subTest(mode=mode), patch.object(
+                self.client, "fetch_realtime_near_stop_batch", side_effect=Timeout("slow"),
+            ):
+                self.assertEqual(self._plates(mode=mode), {})
+                stops = {s["stopid"]: s["eta"] for s in self.snapshot["paths"][0]["stops"]}
+                self.assertEqual(stops, {"STOP2": 60})
 
 
 if __name__ == "__main__":

@@ -61,6 +61,11 @@ BACKFILL_MAX_ANCHOR_STOP_DISTANCE_METERS = 150.0
 BACKFILL_MAX_DISAPPEARANCE_SECONDS = 90
 BACKFILL_MAX_BUS_AGE_SECONDS = 90
 REALTIME_MAX_AGE_SECONDS = 90
+# RealTimeNearStop: how long ago a bus may last have been heard from, and how
+# long an "arrived" event is believed when the stop has no ETA to confirm it.
+NEAR_STOP_MAX_BUS_AGE_SECONDS = 90
+NEAR_STOP_AT_STOP_SECONDS = 30
+NEAR_STOP_ARRIVED_EVENT = 1
 STALE_REASON_STOP_AGE = "stop_age"
 TAICHUNG_MAX_CONDITIONAL_BATCHES = 256
 DISTANCE_FALLBACK_ROUTE_FACTOR = 1.15
@@ -979,6 +984,133 @@ def _build_buses_payload(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(buses_by_plate.values())
 
 
+def _next_stop_after(
+    path_meta: dict[str, Any],
+    *,
+    stopid: str,
+    stop_seq: int | None,
+) -> str | None:
+    """The stop that follows ``stopid`` on a path, or None at its end.
+
+    ``stop_seq`` is what the feed said; it is trusted only where the path has
+    that stop at that position, so a renumbered path falls back to its own
+    index instead of stepping from the wrong place.
+    """
+    ordered = sorted(
+        (
+            (seq, str(stop.get("stopid") or ""))
+            for stop in path_meta.get("stops") or []
+            if isinstance(stop, dict)
+            and (seq := _to_int_or_none(stop.get("seq"))) is not None
+            and stop.get("stopid")
+        ),
+    )
+    current_seq = stop_seq if (stop_seq, stopid) in ordered else None
+    if current_seq is None:
+        current_seq = _to_int_or_none(
+            (path_meta.get("stop_index") or {}).get(stopid, {}).get("seq")
+        )
+    if current_seq is None:
+        return None
+    for seq, next_stopid in ordered:
+        if seq > current_seq:
+            return next_stopid
+    return None
+
+
+def _place_near_stop_buses(
+    *,
+    paths: dict[int, dict[str, Any]],
+    grouped: dict[int, dict[str, dict[str, Any]]],
+    items: list[dict[str, Any]],
+    buses: list[dict[str, Any]],
+    now_ts: int,
+) -> None:
+    """Name the vehicle on a stop from RealTimeNearStop rows.
+
+    For feeds whose ETA rows carry no plate. A bus goes on the stop it is at,
+    or else on the one it is heading for -- where a feed with plates would
+    list it, since that is the stop whose ETA is this bus's.
+
+    The event flag alone does not say which: "arrived" is often still set
+    minutes after the bus has gone. The stop's own ETA settles it, and only
+    where the stop has none does the age of the event.
+    """
+    if not items:
+        return
+
+    position_times: dict[str, int] = {}
+    for bus in buses:
+        plate = _normalize_plate(bus.get("id"))
+        bus_time = _to_int_or_none(bus.get("time"))
+        if plate is not None and bus_time is not None:
+            position_times[plate] = bus_time
+
+    latest: dict[str, tuple[int, dict[str, Any]]] = {}
+    for item in items:
+        if _to_int_or_none(item.get("DutyStatus")) == 2:
+            continue
+        plate = _normalize_plate(item.get("PlateNumb"))
+        if plate is None:
+            continue
+        event_ts = _to_unix_seconds(item.get("GPSTime")) or 0
+        current = latest.get(plate)
+        if current is None or event_ts > current[0]:
+            latest[plate] = (event_ts, item)
+
+    placed = {
+        _normalize_plate(bus.get("id"))
+        for path_bucket in grouped.values()
+        for stop_bucket in path_bucket.values()
+        for bus in stop_bucket.get("buses") or []
+    }
+
+    for plate in sorted(latest):
+        if plate in placed:
+            continue
+        event_ts, item = latest[plate]
+        pathid = _to_int_or_none(item.get("Direction"))
+        path_meta = paths.get(pathid) if pathid is not None else None
+        if not path_meta:
+            continue
+        stopid = str(item.get("StopID") or "").strip()
+        if stopid not in (path_meta.get("stop_index") or {}):
+            continue
+
+        # The event time stands still while a bus sits between two stops, so
+        # its last position is what shows the bus is still out there.
+        last_heard = max(event_ts, position_times.get(plate, 0))
+        if now_ts - last_heard > NEAR_STOP_MAX_BUS_AGE_SECONDS:
+            continue
+
+        path_bucket = grouped.setdefault(pathid, {})
+        at_stop = False
+        if _to_int_or_none(item.get("A2EventType")) == NEAR_STOP_ARRIVED_EVENT:
+            stop_eta = _to_int_or_none((path_bucket.get(stopid) or {}).get("eta"))
+            if stop_eta is not None:
+                at_stop = stop_eta <= NEAR_STOP_AT_STOP_SECONDS
+            else:
+                at_stop = now_ts - event_ts <= NEAR_STOP_AT_STOP_SECONDS
+
+        target_stopid = stopid if at_stop else _next_stop_after(
+            path_meta,
+            stopid=stopid,
+            stop_seq=_to_int_or_none(item.get("StopSequence")),
+        )
+        if target_stopid is None:
+            # Left the last stop: the trip is over.
+            continue
+
+        stop_bucket = path_bucket.get(target_stopid)
+        if stop_bucket is None:
+            stop_bucket = path_bucket[target_stopid] = _create_stop_bucket(target_stopid)
+            # The row was published just now even when its event is older; an
+            # event time here would age the whole route into "stale".
+            _set_stop_bucket_updated_at(stop_bucket, _item_updated_at(item) or now_ts)
+        stop_bucket["buses"].append({"id": plate, "type": "normal", "source": TDX_SOURCE})
+        placed.add(plate)
+
+
 def _backfill_snapshot_from_buses(
     *,
     routeid: str,
@@ -1781,6 +1913,7 @@ class RealtimeService:
         )
 
         buses_response = self._fetch_optional_buses(city, effective_routeids)
+        near_stop_by_route = self._fetch_near_stop_by_route(city, effective_routeids)
         items_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for item in response.payload or []:
             routeid = _tdx_item_to_local(city, item, settings=self.settings)
@@ -1812,6 +1945,7 @@ class RealtimeService:
                 static_route,
                 items_by_route.get(routeid, []),
                 realtime_buses=buses,
+                near_stop_items=near_stop_by_route.get(routeid),
             )
             self._set_cached(routeid, snapshot)
             self._store_travel_times_for_snapshot(
@@ -1935,6 +2069,7 @@ class RealtimeService:
 
         preview_done_at = time.perf_counter()
         buses_response = self._fetch_optional_buses(city, effective_routeids)
+        near_stop_by_route = self._fetch_near_stop_by_route(city, effective_routeids)
         buses_done_at = time.perf_counter()
 
         tdx_buses_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -1960,6 +2095,7 @@ class RealtimeService:
                 static_route,
                 items_by_route.get(routeid, []),
                 realtime_buses=buses,
+                near_stop_items=near_stop_by_route.get(routeid),
             )
             self._set_cached(routeid, snapshot)
             self._store_travel_times_for_snapshot(
@@ -1996,6 +2132,34 @@ class RealtimeService:
             LOGGER.warning("vehicle positions unavailable; preserving ETA city=%s", city)
             return None
 
+    def _fetch_near_stop_by_route(
+        self,
+        city: str,
+        routeids: Iterable[str],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """RealTimeNearStop rows per local routeid, for cities that need them.
+
+        Optional like the positions: a failure costs the plates, never the ETA.
+        """
+        if city not in getattr(self.settings, "tdx_near_stop_cities", ()):
+            return {}
+        wanted = set(routeids)
+        if not wanted:
+            return {}
+        try:
+            payload = self.client.fetch_realtime_near_stop_batch(city, sorted(wanted)).payload
+        except Exception:
+            LOGGER.warning("near-stop vehicles unavailable; preserving ETA city=%s", city)
+            return {}
+        rows_by_route: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for item in payload if isinstance(payload, list) else []:
+            if not isinstance(item, dict):
+                continue
+            routeid = _tdx_item_to_local(city, item, settings=self.settings)
+            if routeid in wanted:
+                rows_by_route[routeid].append(item)
+        return rows_by_route
+
     def _get_single_route_snapshot(
         self,
         routeid: str,
@@ -2012,6 +2176,7 @@ class RealtimeService:
             items: list[dict[str, Any]] = []
             buses: list[dict[str, Any]] = []
             fetched_buses = False
+            near_stop_items: list[dict[str, Any]] = []
             ebus_captured_at = None
             ebus_buses = False
             for city in self._candidate_cities_for_route(routeid):
@@ -2024,6 +2189,8 @@ class RealtimeService:
                     current_buses = []
                 if current_buses:
                     buses = _build_buses_payload(current_buses)
+                if current_buses or current_items:
+                    near_stop_items = self._fetch_near_stop_by_route(city, [routeid]).get(routeid, [])
                 if current_items:
                     items = current_items
                     break
@@ -2063,7 +2230,9 @@ class RealtimeService:
                     buses = self.route_buses_service.seed_fallback_cache(routeid, buses)
                 elif fetched_buses:
                     self.route_buses_service.seed_cache(routeid, buses)
-            snapshot = self._build_snapshot(routeid, static_route, items, realtime_buses=buses)
+            snapshot = self._build_snapshot(
+                routeid, static_route, items, realtime_buses=buses, near_stop_items=near_stop_items,
+            )
         except Exception:
             stale = self._get_cached(routeid, allow_expired=True)
             if stale is not None:
@@ -2146,6 +2315,7 @@ class RealtimeService:
         realtime_buses: list[dict[str, Any]] | None = None,
         *,
         update_plate_states: bool = True,
+        near_stop_items: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         now_ts = int(time.time())
         item_times = []
@@ -2297,6 +2467,13 @@ class RealtimeService:
             grouped=grouped,
             native_plates_by_path=native_plates_by_path,
             disappeared_native_plates_by_path=disappeared_native_plates_by_path,
+            buses=realtime_buses,
+            now_ts=now_ts,
+        )
+        _place_near_stop_buses(
+            paths=paths,
+            grouped=grouped,
+            items=near_stop_items or [],
             buses=realtime_buses,
             now_ts=now_ts,
         )

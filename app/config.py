@@ -252,6 +252,11 @@ class Settings:
     # instead — a SubRouteUID filter matches nothing there. Set the env var to
     # an empty value to fall back to the legacy SubRouteUID filter everywhere.
     tdx_routeuid_filter_cities: tuple[str, ...] = ("Taipei", "NewTaipei")
+    # Cities whose ETA feed names no vehicle at all (雙北: no PlateNumb, no
+    # Estimates). There the plate shown on a stop comes from RealTimeNearStop,
+    # at the price of one more TDX request per batch of routes on every
+    # refresh. Set the env var to an empty value to turn it off.
+    tdx_near_stop_cities: tuple[str, ...] = ("Taipei", "NewTaipei")
     # Whole-city live bus feed (全公車地圖). One unfiltered TDX pull per city is
     # cached for this long and shared by every client, so upstream load is
     # bounded by the TTL rather than by how many people have the map open.
@@ -435,6 +440,12 @@ class Settings:
                 ("Taipei", "NewTaipei")
                 if os.getenv("TDX_ROUTEUID_FILTER_CITIES") is None
                 else _split_csv(os.getenv("TDX_ROUTEUID_FILTER_CITIES"), ())
+            ),
+            # Same unset/empty distinction: empty means "no cities".
+            tdx_near_stop_cities=(
+                ("Taipei", "NewTaipei")
+                if os.getenv("TDX_NEAR_STOP_CITIES") is None
+                else _split_csv(os.getenv("TDX_NEAR_STOP_CITIES"), ())
             ),
             city_buses_cache_ttl=int(os.getenv("CITY_BUSES_CACHE_TTL", "15")),
             city_buses_stale_max_seconds=int(

@@ -389,6 +389,7 @@ FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣�
 | `REALTIME_CACHE_TTL` | 記憶體內即時資料快取秒數 | `15` |
 | `REALTIME_TRACK_TTL` | 同城市即時查詢的批次時窗秒數 | `30` |
 | `REALTIME_REQUEST_BUDGET_SECONDS` | API 上游等待預算；排隊、權杖取得、節流、重試與各資源共用期限 | `10` |
+| `TDX_NEAR_STOP_CITIES` | 到站資料不帶車牌、改由 TDX `RealTimeNearStop` 取得站上車牌的縣市（逗號分隔）；每次更新每 25 條路線多一個 TDX 請求，設為空值可關閉 | `Taipei,NewTaipei` |
 
 ### 網路與部署
 
@@ -832,6 +833,7 @@ curl http://127.0.0.1:8000/api/v1/routes/TPE307/realtime
 - `message`：站牌狀態文字（向下相容；`eta` 有值時通常為空）
 - `buses`：預估最快抵達本站的車輛車牌（每輛車只會出現一次）
   - `source`：`tdx`（原生逐站到站資料）或 `backfill_buses`（原本在 TDX 到站資料中出現、後來消失的車輛，暫時以 `/realtime/buses` 車輛位置回補）
+  - 雙北的到站資料不帶車牌，車牌改取自 TDX `RealTimeNearStop`（`source` 仍為 `tdx`）：車在站上就列在該站，已離站則列在下一站；該站的 `etas[].plate` 仍為 `null`
 - `etas`：本站所有有效預估到站清單，每筆包含：
   - `plate`：車牌（若有）
   - `eta`：預估到站秒數
