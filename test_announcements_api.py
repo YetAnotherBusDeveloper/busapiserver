@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from app import announcement_push
 from app.api import announcements as announcements_api
 from app.api.announcements import (
     AnnouncementCreateRequest,
@@ -70,12 +71,12 @@ class AnnouncementsApiTests(unittest.TestCase):
         init_app_db(self.db_path.parent / "app.db")
         self.settings = _settings(self.db_path)
         self._original_get_request_principal = announcements_api.get_request_principal
-        self._original_send_announcement_push = announcements_api.send_announcement_push
+        self._original_send_announcement_push = announcement_push.send_announcement_push
         reset_rate_limit_state()
 
     def tearDown(self) -> None:
         announcements_api.get_request_principal = self._original_get_request_principal
-        announcements_api.send_announcement_push = self._original_send_announcement_push
+        announcement_push.send_announcement_push = self._original_send_announcement_push
         self.temp_dir.cleanup()
         reset_rate_limit_state()
 
@@ -256,7 +257,7 @@ class AnnouncementsApiTests(unittest.TestCase):
         request = self._request()
         self._set_principal("admin")
         calls: list[dict[str, object]] = []
-        announcements_api.send_announcement_push = lambda settings, announcement: (
+        announcement_push.send_announcement_push = lambda settings, announcement: (
             calls.append({"settings": settings, "announcement": dict(announcement)}) or {
                 "attempted": True,
                 "sent": 2,
@@ -276,10 +277,15 @@ class AnnouncementsApiTests(unittest.TestCase):
             ),
         )
 
+        self.assertEqual(created["push_notification"], {"state": "queued", "attempted": False})
+        self.assertEqual(calls, [])
+        self.assertTrue(announcement_push.AnnouncementDispatcher(self.settings).dispatch_next())
+        self.assertFalse(announcement_push.AnnouncementDispatcher(self.settings).dispatch_next())
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["settings"], self.settings)
         self.assertEqual(calls[0]["announcement"]["id"], "push-test")
-        self.assertEqual(created["push_notification"]["sent"], 2)
+        stats = announcements_api.list_all_announcements(request)[0]["push_notification"]
+        self.assertEqual((stats["state"], stats["sent"]), ("complete", 2))
 
     def _seed_announcement(self, announcement_id: str) -> str:
         request = self._request()

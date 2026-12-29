@@ -1,61 +1,199 @@
+"""Shared HTTP v1 transport. Never return provider text, tokens or exception details."""
+
 from __future__ import annotations
 
 import json
+import random
+import threading
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
 import requests
 
-from app.apns import apns_configured, send_apns_announcement
+from app.apns import apns_configured
 from app.config import Settings
-from app.db import get_connection
+from app.push_registry import invalidate
 
-_FCM_PLATFORMS = ("android", "web")
-_PUSH_PLATFORMS = (*_FCM_PLATFORMS, "ios")
 _FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+_lock = threading.Lock()
+_cached: tuple[Settings, str, float] | None = None
+_CODES = {
+    "UNREGISTERED",
+    "NOT_FOUND",
+    "PERMISSION_DENIED",
+    "INVALID_ARGUMENT",
+    "UNAUTHENTICATED",
+    "RESOURCE_EXHAUSTED",
+    "SENDER_ID_MISMATCH",
+    "QUOTA_EXCEEDED",
+    "THIRD_PARTY_AUTH_ERROR",
+    "APNS_AUTH_ERROR",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "UNSPECIFIED_ERROR",
+}
 
 
-def register_announcement_push_token(
-    db_path: str | Path,
-    *,
-    token: str,
-    platform: str,
-    user_agent: str | None,
-) -> None:
-    normalized_token = token.strip()
-    normalized_platform = platform.strip().lower()
-    if not normalized_token:
-        raise ValueError("Push token must not be empty.")
-    if normalized_platform not in _FCM_PLATFORMS:
-        raise ValueError("Unsupported push platform.")
+def _refresh(settings: Settings) -> tuple[str, float] | None:
+    info = _load_service_account_info(settings)
+    if not info:
+        return None
+    from google.auth.transport.requests import Request
+    from google.oauth2 import service_account
 
-    now = int(time.time())
-    with get_connection(db_path) as connection:
-        connection.execute(
-            """
-            INSERT INTO announcement_push_tokens (
-                token,
-                platform,
-                user_agent,
-                created_at,
-                last_seen_at
-            )
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(token) DO UPDATE SET
-                platform = excluded.platform,
-                user_agent = excluded.user_agent,
-                last_seen_at = excluded.last_seen_at
-            """,
-            (
-                normalized_token,
-                normalized_platform,
-                (user_agent or "").strip(),
-                now,
-                now,
-            ),
+    credentials = service_account.Credentials.from_service_account_info(info, scopes=[_FCM_SCOPE])
+    credentials.refresh(Request())
+    if not credentials.token or not credentials.expiry:
+        return None
+    expiry = credentials.expiry.replace(tzinfo=timezone.utc).timestamp()
+    return credentials.token, expiry
+
+
+def access_token(settings: Settings, *, rejected: str | None = None) -> str | None:
+    """Single-flight refresh, including simultaneous 401s for the same old token."""
+    global _cached
+    with _lock:
+        if _cached and _cached[0] is settings and _cached[1] != rejected and time.time() < _cached[2] - 120:
+            return _cached[1]
+        _cached = None
+        try:
+            pair = _refresh(settings)
+        except Exception:  # noqa: BLE001 - OAuth exceptions can contain credentials.
+            # Includes file, parsing and OAuth errors. No raw exception logging.
+            return None
+        if not pair:
+            return None
+        _cached = (settings, *pair)
+        return pair[0]
+
+
+def error_code(response: requests.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(error, dict):
+        details = error.get("details")
+        for detail in details if isinstance(details, list) else []:
+            if (
+                isinstance(detail, dict)
+                and detail.get("@type") == "type.googleapis.com/google.firebase.fcm.v1.FcmError"
+            ):
+                code = detail.get("errorCode")
+                if isinstance(code, str) and code in _CODES:
+                    return code
+        status = error.get("status")
+        if isinstance(status, str) and status in _CODES:
+            return status
+    return f"HTTP_{response.status_code}"
+
+
+def _retry_after(response: requests.Response) -> float:
+    value = response.headers.get("Retry-After")
+    if not isinstance(value, str):
+        return 0
+    try:
+        if value.isdigit():
+            return float(value)
+        return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def send_one(settings: Settings, bearer: str, message: dict) -> tuple[str | None, float | None]:
+    """Return (safe error code, retry delay). An accepted message isn't a device ACK."""
+    try:
+        response = requests.post(
+            f"https://fcm.googleapis.com/v1/projects/{settings.fcm_project_id}/messages:send",
+            headers={"Authorization": f"Bearer {bearer}"},
+            json={"message": message},
+            timeout=(4, 10),
+            allow_redirects=False,
         )
-        connection.commit()
+    except requests.ConnectTimeout:
+        return "CONNECT_TIMEOUT", 10
+    except requests.RequestException:
+        # Ambiguous (including read timeout): a retry could show two alerts.
+        return "TRANSPORT_ERROR", None
+    if 200 <= response.status_code < 300:
+        return None, None
+    code = error_code(response)
+    if response.status_code == 401 and code in {"UNAUTHENTICATED", "HTTP_401"}:
+        return "UNAUTHENTICATED", None
+    if response.status_code in {429, 500, 502, 503, 504}:
+        delay = 60 if response.status_code == 429 else 10
+        return code, max(delay, _retry_after(response))
+    return code, None
+
+
+def deliver(
+    settings: Settings,
+    entries: list[dict],
+    build: Callable[[dict, int], dict | None],
+    *,
+    expires_at: int,
+    authorize: Callable | None = None,
+    send: Callable | None = None,
+) -> dict[str, Any]:
+    """Background fan-out. Retry only known rejections, with a fresh TTL and registration check."""
+    result: dict[str, Any] = {"attempted": True, "sent": 0, "failed": 0, "invalidated": 0, "skipped": True}
+    if not entries:
+        return {**result, "reason": "No matching FCM devices."}
+    if expires_at <= time.time():
+        return {**result, "reason": "Expired."}
+    authorize = authorize or access_token
+    send = send or send_one
+    initial = authorize(settings)
+    if initial is None:
+        return {**result, "failed": len(entries), "reason": "FCM authorization unavailable."}
+
+    def attempt(entry: dict) -> tuple[str | None, bool]:
+        try:
+            bearer = initial
+            for index in range(2):
+                ttl = min(2419200, expires_at - int(time.time()))
+                if ttl <= 0:
+                    return "EXPIRED", False
+                message = build(entry, ttl)
+                if not message:
+                    return "SUPERSEDED", False
+                code, delay = send(settings, bearer, message)
+                if code == "UNREGISTERED":
+                    return code, invalidate(settings.app_db_path, entry)
+                if index or not code:
+                    return code, False
+                if code == "UNAUTHENTICATED":
+                    bearer = authorize(settings, rejected=bearer)
+                    if not bearer:
+                        return code, False
+                elif delay is not None and delay <= 60 and time.time() + delay < expires_at:
+                    time.sleep(delay + random.uniform(0, 1))
+                else:
+                    return code, False
+        except Exception:  # noqa: BLE001 - isolate provider failures without exposing secrets.
+            # One bad payload, transport or concurrent write must not abort a broadcast.
+            return "DELIVERY_ERROR", False
+        return "DELIVERY_ERROR", False
+
+    result["skipped"] = False
+    errors = []
+    with ThreadPoolExecutor(max_workers=min(8, len(entries)), thread_name_prefix="fcm") as pool:
+        for start in range(0, len(entries), 128):
+            batch = entries[start : start + 128]
+            for entry, (code, invalid) in zip(batch, pool.map(attempt, batch)):
+                result["failed" if code else "sent"] += 1
+                result["invalidated"] += int(invalid)
+                if code and len(errors) < 10:
+                    errors.append({"platform": entry["platform"], "code": code})
+    if errors:
+        result["errors"] = errors
+    return result
 
 
 def announcement_push_public_config(settings: Settings) -> dict[str, Any]:
@@ -69,286 +207,18 @@ def announcement_push_public_config(settings: Settings) -> dict[str, Any]:
         "measurementId": settings.fcm_web_measurement_id,
         "vapidKey": settings.fcm_web_vapid_key,
     }
-    fcm_enabled = _has_service_account_credentials(settings)
+    fcm_enabled = has_credentials(settings)
     apns_enabled = apns_configured(settings)
     return {
         "enabled": fcm_enabled or apns_enabled,
         "fcm_enabled": fcm_enabled,
         "apns_enabled": apns_enabled,
+        "ios_fcm_enrollment": fcm_enabled and settings.fcm_ios_enrollment_enabled,
         "app_base_url": settings.app_public_base_url,
         "project_id": settings.fcm_project_id,
         "web_enabled": _web_push_is_configured(settings),
         "web": web,
     }
-
-
-def send_announcement_push(
-    settings: Settings,
-    announcement: dict[str, Any],
-) -> dict[str, Any]:
-    push_platforms = _target_push_platforms(announcement)
-    if not push_platforms:
-        return {
-            "attempted": True,
-            "sent": 0,
-            "failed": 0,
-            "invalidated": 0,
-            "skipped": True,
-            "reason": "Announcement targets do not include android, web or ios.",
-        }
-
-    fcm_platforms = tuple(p for p in push_platforms if p in _FCM_PLATFORMS)
-    if "ios" not in push_platforms:
-        return _send_fcm_announcement(settings, announcement, fcm_platforms)
-    ios = send_apns_announcement(settings, announcement)
-    if not fcm_platforms:
-        return ios
-    fcm = _send_fcm_announcement(settings, announcement, fcm_platforms)
-    if ios["skipped"] and not fcm["skipped"]:
-        return fcm
-    if fcm["skipped"] and not ios["skipped"]:
-        return ios
-
-    result = {
-        "attempted": True,
-        "skipped": ios["skipped"] and fcm["skipped"],
-        **{key: ios[key] + fcm[key] for key in ("sent", "failed", "invalidated")},
-    }
-    errors = ios.get("errors", []) + fcm.get("errors", [])
-    if errors:
-        result["errors"] = errors[:10]
-    reasons = [r["reason"] for r in (ios, fcm) if r.get("reason")]
-    if reasons:
-        result["reason"] = " ".join(reasons)
-    return result
-
-
-def _send_fcm_announcement(
-    settings: Settings,
-    announcement: dict[str, Any],
-    push_platforms: tuple[str, ...],
-) -> dict[str, Any]:
-    if not _has_service_account_credentials(settings):
-        return {
-            "attempted": True,
-            "sent": 0,
-            "failed": 0,
-            "invalidated": 0,
-            "skipped": True,
-            "reason": "FCM service account credentials are not configured.",
-        }
-
-    tokens = _load_push_tokens(settings.app_db_path, platforms=push_platforms)
-    if not tokens:
-        return {
-            "attempted": True,
-            "sent": 0,
-            "failed": 0,
-            "invalidated": 0,
-            "skipped": True,
-            "reason": "No registered push tokens matched this announcement.",
-        }
-
-    access_token, auth_error = _build_access_token(settings)
-    if access_token is None:
-        return {
-            "attempted": True,
-            "sent": 0,
-            "failed": len(tokens),
-            "invalidated": 0,
-            "skipped": False,
-            "reason": auth_error or "Could not build an FCM access token.",
-        }
-
-    endpoint = (
-        f"https://fcm.googleapis.com/v1/projects/"
-        f"{settings.fcm_project_id}/messages:send"
-    )
-    invalid_tokens: list[str] = []
-    errors: list[dict[str, str]] = []
-    sent = 0
-    failed = 0
-
-    for entry in tokens:
-        payload = {"message": _build_fcm_message(settings, announcement, entry)}
-        try:
-            response = requests.post(
-                endpoint,
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": "application/json; charset=utf-8",
-                },
-                json=payload,
-                timeout=20,
-            )
-        except requests.RequestException:
-            failed += 1
-            errors.append(
-                {
-                    "platform": entry["platform"],
-                    "error": "FCM request failed.",
-                }
-            )
-            continue
-
-        if response.ok:
-            sent += 1
-            continue
-
-        failed += 1
-        error_code, error_message = _extract_fcm_error(response)
-        errors.append(
-            {
-                "platform": entry["platform"],
-                "error": error_message.replace(entry["token"], "[redacted]"),
-                "code": error_code,
-            }
-        )
-        if error_code == "UNREGISTERED":
-            invalid_tokens.append(entry["token"])
-
-    if invalid_tokens:
-        _delete_push_tokens(settings.app_db_path, invalid_tokens)
-
-    result: dict[str, Any] = {
-        "attempted": True,
-        "sent": sent,
-        "failed": failed,
-        "invalidated": len(invalid_tokens),
-        "skipped": False,
-    }
-    if errors:
-        result["errors"] = errors[:10]
-    return result
-
-
-def _build_fcm_message(
-    settings: Settings,
-    announcement: dict[str, Any],
-    token_entry: dict[str, str],
-) -> dict[str, Any]:
-    announcement_id = f"{announcement.get('id') or ''}".strip()
-    title = f"{announcement.get('title') or 'YABus'}".strip() or "YABus"
-    body = f"{announcement.get('content') or ''}".strip()
-    link = (
-        f"{settings.app_public_base_url}/"
-        f"{_announcement_detail_path(announcement_id).lstrip('/')}"
-    )
-    platform = token_entry["platform"]
-    data = {
-        "announcement_id": announcement_id,
-        "title": title,
-        "content": body,
-        "link": link,
-    }
-    message: dict[str, Any] = {
-        "token": token_entry["token"],
-        "data": data,
-    }
-
-    if platform == "android":
-        message["notification"] = {
-            "title": title,
-            "body": body,
-        }
-        message["android"] = {
-            "priority": "high",
-            "notification": {
-                "click_action": "FLUTTER_NOTIFICATION_CLICK",
-            },
-        }
-    elif platform == "web":
-        message["webpush"] = {
-            "headers": {"Urgency": "high"},
-            "fcm_options": {"link": link},
-            "notification": {
-                "title": title,
-                "body": body,
-                "icon": f"{settings.app_public_base_url}/icons/Icon-192.png",
-                "data": {
-                    "announcementId": announcement_id,
-                    "link": link,
-                },
-            },
-        }
-
-    return message
-
-
-def _target_push_platforms(announcement: dict[str, Any]) -> tuple[str, ...]:
-    targets = announcement.get("targets")
-    if not isinstance(targets, dict):
-        return _PUSH_PLATFORMS
-
-    platforms = targets.get("platforms")
-    if not isinstance(platforms, list) or not platforms:
-        return _PUSH_PLATFORMS
-
-    normalized = []
-    for item in platforms:
-        platform = f"{item or ''}".strip().lower()
-        if platform in _PUSH_PLATFORMS and platform not in normalized:
-            normalized.append(platform)
-    return tuple(normalized)
-
-
-def _announcement_detail_path(announcement_id: str) -> str:
-    return f"/announcement/{announcement_id}"
-
-
-def _load_push_tokens(
-    db_path: str | Path,
-    *,
-    platforms: tuple[str, ...],
-) -> list[dict[str, str]]:
-    placeholders = ", ".join("?" for _ in platforms)
-    with get_connection(db_path) as connection:
-        rows = connection.execute(
-            f"""
-            SELECT token, platform
-            FROM announcement_push_tokens
-            WHERE platform IN ({placeholders})
-            ORDER BY last_seen_at DESC, created_at DESC
-            """,
-            platforms,
-        ).fetchall()
-    return [{"token": row["token"], "platform": row["platform"]} for row in rows]
-
-
-def _delete_push_tokens(db_path: str | Path, tokens: list[str]) -> None:
-    placeholders = ", ".join("?" for _ in tokens)
-    with get_connection(db_path) as connection:
-        connection.execute(
-            f"DELETE FROM announcement_push_tokens WHERE token IN ({placeholders})",
-            tokens,
-        )
-        connection.commit()
-
-
-def _build_access_token(settings: Settings) -> tuple[str | None, str | None]:
-    info = _load_service_account_info(settings)
-    if info is None:
-        return None, "FCM service account credentials are not configured."
-
-    try:
-        from google.auth.transport.requests import Request as GoogleAuthRequest
-        from google.oauth2 import service_account
-    except ImportError:
-        return None, "google-auth is not installed on the server."
-
-    try:
-        credentials = service_account.Credentials.from_service_account_info(
-            info,
-            scopes=[_FCM_SCOPE],
-        )
-        credentials.refresh(GoogleAuthRequest())
-    except Exception:  # noqa: BLE001 - don't include credential or response text
-        return None, "FCM credential refresh failed."
-
-    token = credentials.token
-    if not token:
-        return None, "FCM credential refresh returned no access token."
-    return token, None
 
 
 def _load_service_account_info(settings: Settings) -> dict[str, Any] | None:
@@ -373,7 +243,9 @@ def _load_service_account_info(settings: Settings) -> dict[str, Any] | None:
     return _normalize_service_account_info(info)
 
 
-def _normalize_service_account_info(info: dict[str, Any]) -> dict[str, Any]:
+def _normalize_service_account_info(info: Any) -> dict[str, Any] | None:
+    if not isinstance(info, dict):
+        return None
     normalized = dict(info)
     private_key = normalized.get("private_key")
     if isinstance(private_key, str):
@@ -381,7 +253,7 @@ def _normalize_service_account_info(info: dict[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _has_service_account_credentials(settings: Settings) -> bool:
+def has_credentials(settings: Settings) -> bool:
     if settings.fcm_service_account_json and settings.fcm_service_account_json.strip():
         return True
     raw_path = (settings.fcm_service_account_json_path or "").strip()
@@ -400,18 +272,3 @@ def _web_push_is_configured(settings: Settings) -> bool:
             settings.fcm_web_vapid_key,
         )
     )
-
-
-def _extract_fcm_error(response: requests.Response) -> tuple[str, str]:
-    try:
-        payload = response.json()
-    except ValueError:
-        return "", f"HTTP {response.status_code}"
-
-    error = payload.get("error") if isinstance(payload, dict) else None
-    if not isinstance(error, dict):
-        return "", f"HTTP {response.status_code}"
-
-    code = f"{error.get('status') or ''}".strip().upper()
-    message = f"{error.get('message') or ''}".strip() or f"HTTP {response.status_code}"
-    return code, message

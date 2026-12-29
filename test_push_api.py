@@ -26,7 +26,7 @@ from app.api.push import (
 )
 from app.config import Settings
 from app.db import get_connection, init_app_db, init_db
-from app.fcm import send_announcement_push
+from app.announcement_push import send_announcement_push
 from app.main import app
 
 
@@ -205,7 +205,7 @@ class PushApiTests(unittest.TestCase):
                     httpx.Response(200),
                 ],
             ) as post,
-            patch("app.fcm._build_access_token") as fcm_auth,
+            patch("app.fcm.access_token") as fcm_auth,
         ):
             result = send_announcement_push(self.settings, announcement)
         fcm_auth.assert_not_called()
@@ -291,10 +291,10 @@ class PushApiTests(unittest.TestCase):
             patch.object(
                 httpx.HTTPTransport, "handle_request", return_value=httpx.Response(200)
             ) as apns_post,
-            patch("app.fcm._build_access_token", return_value=("mock", None)) as auth,
+            patch("app.fcm.access_token", return_value="mock") as auth,
             patch("app.fcm.requests.post") as fcm_post,
         ):
-            fcm_post.return_value.ok = True
+            fcm_post.return_value.status_code = 200
             android = {"id": "a", "targets": {"platforms": ["android"]}}
             self.assertEqual(send_announcement_push(self.settings, android)["sent"], 1)
             apns_post.assert_not_called()
@@ -303,10 +303,10 @@ class PushApiTests(unittest.TestCase):
             self.assertEqual(
                 fcm_post.call_args.kwargs["json"]["message"]["token"], "android-test"
             )
-            auth.return_value = (None, "mock error")
+            auth.return_value = None
             partial = send_announcement_push(self.settings, {"id": "a"})
             self.assertEqual((partial["sent"], partial["failed"]), (1, 1))
-            auth.return_value = ("mock", None)
+            auth.return_value = "mock"
             bad_key = replace(self.settings, apple_sign_in_private_key="invalid")
             partial = send_announcement_push(bad_key, {"id": "a"})
             self.assertEqual((partial["sent"], partial["failed"]), (1, 1))

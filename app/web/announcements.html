@@ -379,11 +379,14 @@
     }
 
     function describePushResult(result) {
+      if (result?.state === "queued") return "推播已排入佇列，稍後重新整理查看結果。";
+      if (result?.state === "running") return "推播處理中，請稍後重新整理。";
+      if (result?.state === "failed") return "推播中斷，部分裝置可能已收到。";
       if (!result || !result.attempted) return "";
       if (result.skipped) {
         return `推播未送出：${result.reason || "沒有符合的裝置或尚未完成推播設定。"}`
       }
-      const summary = `推播結果：成功 ${result.sent || 0}，失敗 ${result.failed || 0}`;
+      const summary = `推播結果：供應商已接受 ${result.sent || 0}，失敗 ${result.failed || 0}`;
       if (result.invalidated) {
         return `${summary}，已清除 ${result.invalidated} 個失效 token。`;
       }
@@ -427,6 +430,7 @@
             <div class="card-meta" style="display: flex; gap: 8px; align-items: center;">${statusPill(a)}${targetsPills(a)}</div>
           </div>
           <div class="content-preview" style="color: var(--md-sys-color-outline); margin: 8px 0; font-size: 13px;">${escapeHtml(a.content)}</div>
+          ${a.push_notification ? `<p>${escapeHtml(describePushResult(a.push_notification))}</p>` : ""}
           <div class="card-meta" style="display: flex; gap: 16px; align-items: center; font-size: 11px; color: var(--md-sys-color-outline);">
             <span class="mono">${escapeHtml(a.id)}</span>
             <span>${escapeHtml(fmtTime(a.created_at))}</span>

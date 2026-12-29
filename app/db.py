@@ -381,11 +381,16 @@ CREATE INDEX IF NOT EXISTS idx_announcements_expire_at
     ON announcements(expire_at);
 CREATE TABLE IF NOT EXISTS announcement_push_tokens (
     token        TEXT PRIMARY KEY,
+    target_kind  TEXT NOT NULL DEFAULT 'token' CHECK (target_kind IN ('token', 'fid')),
     platform     TEXT NOT NULL
-                 CHECK (platform IN ('android', 'web')),
+                 CHECK (platform IN ('android', 'web', 'ios')),
     user_agent   TEXT NOT NULL DEFAULT '',
     created_at   INTEGER NOT NULL,
-    last_seen_at INTEGER NOT NULL
+    last_seen_at INTEGER NOT NULL,
+    installation_hash TEXT UNIQUE,
+    apns_hash    TEXT UNIQUE,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    revision     TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_announcement_push_tokens_platform
@@ -397,8 +402,20 @@ CREATE TABLE IF NOT EXISTS announcement_apns_tokens (
     token        TEXT NOT NULL,
     environment  TEXT NOT NULL CHECK (environment IN ('sandbox', 'production')),
     last_seen_ms INTEGER NOT NULL,
+    token_digest TEXT,
     PRIMARY KEY (token, environment)
 );
+
+-- Only the app-data authority dispatches these. No device tokens in jobs.
+CREATE TABLE IF NOT EXISTS announcement_push_jobs (
+    announcement_id TEXT PRIMARY KEY REFERENCES announcements(id) ON DELETE CASCADE,
+    state           TEXT NOT NULL DEFAULT 'queued',
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    result_json     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_announcement_push_jobs_pending
+    ON announcement_push_jobs(state, created_at);
 
 CREATE TABLE IF NOT EXISTS announcement_reactions (
     announcement_id TEXT    NOT NULL,
@@ -526,10 +543,13 @@ CREATE TABLE IF NOT EXISTS account_device_push (
     device_id         INTEGER PRIMARY KEY,
     account_id        INTEGER NOT NULL,
     token             TEXT NOT NULL,
+    target_kind       TEXT NOT NULL DEFAULT 'token' CHECK (target_kind IN ('token', 'fid')),
     platform          TEXT NOT NULL,
     capabilities_json TEXT NOT NULL DEFAULT '{}',
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL,
+    token_id          INTEGER REFERENCES account_device_tokens(id) ON DELETE CASCADE,
+    revision          TEXT NOT NULL DEFAULT '',
     FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE,
     FOREIGN KEY (device_id) REFERENCES account_devices(id) ON DELETE CASCADE
 );
@@ -555,6 +575,7 @@ CREATE TABLE IF NOT EXISTS trip_requests (
     id                 TEXT PRIMARY KEY,
     account_id         INTEGER NOT NULL,
     target_device_id   INTEGER NOT NULL,
+    target_token_id    INTEGER,
     routeid            TEXT NOT NULL,
     pathid             INTEGER NOT NULL,
     board_stopid       TEXT NOT NULL,
@@ -806,6 +827,7 @@ def init_app_db(db_path: str | Path) -> None:
             _migrate_account_devices_add_device_name(connection)
             _migrate_feedback_optional_details(connection)
             _migrate_integration_link_binding(connection)
+            _migrate_push_registrations(connection)
         # The provider rebuild must toggle foreign_keys outside a transaction.
         _migrate_oauth_provider_checks(connection)
 
@@ -984,6 +1006,81 @@ def _migrate_account_devices_add_device_name(connection: sqlite3.Connection) -> 
     }
     if "device_name" not in columns:
         connection.execute("ALTER TABLE account_devices ADD COLUMN device_name TEXT")
+
+
+def _migrate_push_registrations(connection: sqlite3.Connection) -> None:
+    """Upgrade the old two-platform CHECK without losing existing subscriptions.
+
+    init_app_db holds the writer lock. Don't use executescript here: it commits
+    before execution, leaving a half-renamed table on interruption.
+    """
+    # New installations only upload SHA-256(lowercase hex APNs token), so
+    # existing TestFlight subscriptions need a one-time, indexed lookup key.
+    if "token_digest" not in {r["name"] for r in connection.execute("PRAGMA table_info(announcement_apns_tokens)")}:
+        connection.execute("ALTER TABLE announcement_apns_tokens ADD COLUMN token_digest TEXT")
+    missing = connection.execute(
+        "SELECT token FROM announcement_apns_tokens WHERE token_digest IS NULL"
+    ).fetchall()
+    connection.executemany(
+        "UPDATE announcement_apns_tokens SET token_digest=? WHERE token=?",
+        ((hashlib.sha256(r["token"].lower().encode()).hexdigest(), r["token"]) for r in missing),
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_legacy_apns_digest ON announcement_apns_tokens(token_digest, environment)"
+    )
+    columns = {r["name"] for r in connection.execute("PRAGMA table_info(announcement_push_tokens)")}
+    if "installation_hash" not in columns:
+        connection.execute("ALTER TABLE announcement_push_tokens RENAME TO legacy_fcm_tokens")
+        connection.execute(_app_schema_create_table_sql("announcement_push_tokens"))
+        connection.execute(
+            """INSERT INTO announcement_push_tokens (token, platform, user_agent, created_at, last_seen_at)
+               SELECT token, platform, user_agent, created_at, last_seen_at FROM legacy_fcm_tokens"""
+        )
+        connection.execute("DROP TABLE legacy_fcm_tokens")
+        connection.execute("CREATE INDEX idx_announcement_push_tokens_platform ON announcement_push_tokens(platform)")
+        connection.execute("CREATE INDEX idx_announcement_push_tokens_last_seen_at ON announcement_push_tokens(last_seen_at DESC)")
+
+    columns = {r["name"] for r in connection.execute("PRAGMA table_info(account_device_push)")}
+    if "token_id" not in columns:
+        connection.execute(
+            "ALTER TABLE account_device_push ADD COLUMN token_id INTEGER "
+            "REFERENCES account_device_tokens(id) ON DELETE CASCADE"
+        )
+        connection.execute("ALTER TABLE account_device_push ADD COLUMN revision TEXT NOT NULL DEFAULT ''")
+        connection.execute(
+            "ALTER TABLE account_device_push ADD COLUMN target_kind TEXT NOT NULL DEFAULT 'token' "
+            "CHECK (target_kind IN ('token', 'fid'))"
+        )
+        connection.execute(
+            """UPDATE account_device_push AS p SET token_id = (
+                   SELECT t.id FROM account_device_tokens t JOIN account_devices d ON d.id=t.device_id
+                   WHERE t.device_id=p.device_id AND t.account_id=p.account_id
+                     AND d.account_id=p.account_id AND t.revoked_at IS NULL
+                     AND t.created_at <= p.updated_at)"""
+        )
+        # Never guess the owner of ambiguous legacy registrations.
+        connection.execute(
+            """DELETE FROM account_device_push WHERE token_id IS NULL OR token IN (
+                   SELECT token FROM account_device_push GROUP BY token HAVING COUNT(*) > 1)"""
+        )
+    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_push_unique_token ON account_device_push(token)")
+    if "target_token_id" not in {r["name"] for r in connection.execute("PRAGMA table_info(trip_requests)")}:
+        connection.execute("ALTER TABLE trip_requests ADD COLUMN target_token_id INTEGER")
+        connection.execute(
+            """UPDATE trip_requests AS r SET target_token_id = (
+                   SELECT t.id FROM account_device_tokens t WHERE t.device_id=r.target_device_id
+                   AND t.account_id=r.account_id AND t.revoked_at IS NULL AND t.created_at<=r.created_at)
+               WHERE status IN ('pending', 'delivered', 'opened')"""
+        )
+    connection.execute(
+        """CREATE TRIGGER IF NOT EXISTS revoke_device_push AFTER UPDATE OF revoked_at ON account_device_tokens
+           WHEN NEW.revoked_at IS NOT NULL BEGIN
+               DELETE FROM account_device_push WHERE token_id = NEW.id;
+               UPDATE trip_requests SET status='cancelled', updated_at=NEW.revoked_at
+               WHERE target_device_id=NEW.device_id AND target_token_id=NEW.id
+                 AND status IN ('pending','delivered','opened');
+           END"""
+    )
 
 
 def _migrate_integration_link_binding(connection: sqlite3.Connection) -> None:

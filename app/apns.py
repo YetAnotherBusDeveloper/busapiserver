@@ -1,11 +1,10 @@
-"""Send iOS announcement alerts directly to APNs, independently of FCM."""
+"""Temporary, announcement-only adapter for pre-FCM TestFlight clients."""
 
 from __future__ import annotations
 
 import json
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -14,6 +13,7 @@ from cryptography.exceptions import UnsupportedAlgorithm
 
 from app.config import Settings
 from app.db import get_connection
+from app.push_payloads import collapse_id
 
 _HOSTS = {
     "sandbox": "https://api.sandbox.push.apple.com",
@@ -24,22 +24,10 @@ _token_lock = threading.Lock()
 _cached_provider_token: tuple[Settings, int, str] | None = None
 
 
-def register_apns_token(db_path: str | Path, *, token: str, environment: str) -> None:
-    with get_connection(db_path) as connection:
-        connection.execute(
-            """
-            INSERT INTO announcement_apns_tokens (token, environment, last_seen_ms)
-            VALUES (?, ?, ?)
-            ON CONFLICT(token, environment) DO UPDATE SET last_seen_ms = excluded.last_seen_ms
-            """,
-            (token, environment, time.time_ns() // 1_000_000),
-        )
-        connection.commit()
-
-
 def apns_configured(settings: Settings) -> bool:
     return bool(
-        settings.apns_topic
+        settings.legacy_apns_enabled
+        and settings.apns_topic
         and settings.apns_topic.isascii()
         and settings.apns_topic.isprintable()
         and settings.apple_team_id
@@ -92,7 +80,7 @@ def _alert_payload(announcement: dict[str, Any]) -> bytes:
 
 
 def send_apns_announcement(
-    settings: Settings, announcement: dict[str, Any]
+    settings: Settings, announcement: dict[str, Any], devices: list[dict]
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "attempted": True,
@@ -103,10 +91,6 @@ def send_apns_announcement(
     }
     if not apns_configured(settings):
         return {**result, "reason": "APNs credentials or topic are not configured."}
-    with get_connection(settings.app_db_path) as connection:
-        devices = connection.execute(
-            "SELECT token, environment, last_seen_ms FROM announcement_apns_tokens"
-        ).fetchall()
     if not devices:
         return {**result, "reason": "No registered iOS devices."}
 
@@ -126,6 +110,7 @@ def send_apns_announcement(
         "apns-topic": settings.apns_topic,
         "apns-push-type": "alert",
         "apns-priority": "10",
+        "apns-collapse-id": collapse_id(f"announcement-{announcement['id']}"),
         "content-type": "application/json",
     }
     if announcement.get("expire_at"):
@@ -144,6 +129,9 @@ def send_apns_announcement(
         }
     with transport:
         for device in devices:
+            if announcement.get("expire_at") and announcement["expire_at"] <= time.time():
+                result["reason"] = "Expired during legacy delivery."
+                break
             host = _HOSTS[device["environment"]]
             request = httpx.Request(
                 "POST",
@@ -169,11 +157,10 @@ def send_apns_announcement(
                 if not isinstance(error, dict):
                     error = {}
                 code = error.get("reason")
-                if (
-                    not isinstance(code, str)
-                    or not code.isascii()
-                    or not code.isalpha()
-                ):
+                if not isinstance(code, str) or code not in {
+                    "BadDeviceToken", "Unregistered", "InvalidProviderToken", "ExpiredProviderToken",
+                    "DeviceTokenNotForTopic", "BadTopic", "TooManyRequests", "ServiceUnavailable",
+                }:
                     code = f"HTTP {response.status_code}"
                 timestamp = error.get("timestamp")
                 if (response.status_code == 400 and code == "BadDeviceToken") or (

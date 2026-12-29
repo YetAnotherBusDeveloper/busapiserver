@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 from typing import Any
 from uuid import uuid4
@@ -10,18 +9,16 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.announcement_targets import matches_targets, parse_version_constraint
 from app.db import get_connection
-from app.fcm import send_announcement_push
 from app.rate_limit import check_rate_limit, enforce_rate_limit, get_request_principal
 from app.request_analytics import parse_user_agent
-
 
 router = APIRouter(tags=["announcements"], dependencies=[Depends(enforce_rate_limit)])
 
 _ALLOWED_BEHAVIORS = {"none", "once", "forever"}
 _ALLOWED_PLATFORMS = {"android", "ios", "windows", "macos", "linux", "web"}
 _ALLOWED_EDITOR_ROLES = {"mod", "admin"}
-_VERSION_PART_PATTERN = re.compile(r"^(>=|<=|>|<|==|=)?\s*(\d+(?:\.\d+)*)$")
 
 _MAX_REACTION_EMOJI_LENGTH = 32
 _REACTION_LIMIT_REQUESTS = 30
@@ -72,7 +69,7 @@ class AnnouncementTargetsPayload(BaseModel):
         normalized = value.strip()
         if not normalized:
             return None
-        _parse_version_constraint(normalized)
+        parse_version_constraint(normalized)
         return normalized
 
 
@@ -243,15 +240,21 @@ def list_all_announcements(request: Request) -> list[dict[str, Any]]:
     with get_connection(request.app.state.settings.app_db_path) as connection:
         rows = connection.execute(
             """
-            SELECT
-                id, title, content, content_type, author,
-                created_at, expire_at, behavior_json, targets_json,
-                sound_url, embed_json, actions_json
-            FROM announcements
-            ORDER BY created_at DESC, id DESC
+            SELECT a.*, j.state AS push_state, j.result_json
+            FROM announcements a
+            LEFT JOIN announcement_push_jobs j ON j.announcement_id = a.id
+            ORDER BY a.created_at DESC, a.id DESC
             """,
         ).fetchall()
-    return [_row_to_announcement(row) for row in rows]
+    result = []
+    for row in rows:
+        announcement = _row_to_announcement(row)
+        if row["push_state"]:
+            announcement["push_notification"] = {
+                "state": row["push_state"], **(_json_loads(row["result_json"]) or {})
+            }
+        result.append(announcement)
+    return result
 
 
 @router.get("/api/v1/announcements")
@@ -303,7 +306,7 @@ def list_announcements(
     return [
         announcement
         for announcement in announcements
-        if _matches_targets(
+        if matches_targets(
             announcement,
             platform=resolved_platform,
             version=resolved_version,
@@ -338,6 +341,7 @@ def create_announcement(
     _validate_announcement_payload(announcement)
 
     with get_connection(request.app.state.settings.app_db_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute(
             "SELECT 1 FROM announcements WHERE id = ?",
             (announcement["id"],),
@@ -345,14 +349,18 @@ def create_announcement(
         if existing is not None:
             raise HTTPException(status_code=409, detail="Announcement already exists.")
         _upsert_announcement(connection, announcement, updated_at=now)
+        if payload.send_push_notification:
+            connection.execute(
+                "INSERT INTO announcement_push_jobs (announcement_id, created_at, updated_at) VALUES (?, ?, ?)",
+                (announcement["id"], now, now),
+            )
         connection.commit()
     if not payload.send_push_notification:
         return announcement
 
-    push_result = send_announcement_push(request.app.state.settings, announcement)
     return {
         **announcement,
-        "push_notification": push_result,
+        "push_notification": {"state": "queued", "attempted": False},
     }
 
 
@@ -517,29 +525,7 @@ def _validate_announcement_payload(announcement: dict[str, Any]) -> None:
     if targets is not None:
         version_constraint = targets.get("version_constraint")
         if version_constraint:
-            _parse_version_constraint(version_constraint)
-
-
-def _matches_targets(
-    announcement: dict[str, Any],
-    *,
-    platform: str | None,
-    version: str | None,
-) -> bool:
-    targets = announcement.get("targets")
-    if not isinstance(targets, dict):
-        return True
-
-    platforms = targets.get("platforms")
-    if platform is not None and isinstance(platforms, list) and platforms:
-        if platform not in platforms:
-            return False
-
-    version_constraint = targets.get("version_constraint")
-    if version is not None and isinstance(version_constraint, str) and version_constraint.strip():
-        return _matches_version_constraint(version, version_constraint)
-
-    return True
+            parse_version_constraint(version_constraint)
 
 
 def _upsert_announcement(
@@ -723,51 +709,3 @@ def _normalize_platform(value: str | None) -> str | None:
     if normalized not in _ALLOWED_PLATFORMS:
         return None
     return normalized
-
-
-def _parse_version_constraint(constraint: str) -> list[tuple[str, tuple[int, ...]]]:
-    parsed_parts: list[tuple[str, tuple[int, ...]]] = []
-    for raw_part in constraint.split(","):
-        part = raw_part.strip()
-        if not part:
-            continue
-        match = _VERSION_PART_PATTERN.match(part)
-        if match is None:
-            raise HTTPException(status_code=422, detail="Invalid version_constraint.")
-        operator = match.group(1) or "="
-        parsed_parts.append((operator, _parse_version(match.group(2))))
-    if not parsed_parts:
-        raise HTTPException(status_code=422, detail="Invalid version_constraint.")
-    return parsed_parts
-
-
-def _parse_version(raw: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in raw.strip().split("."))
-
-
-def _compare_versions(left: tuple[int, ...], right: tuple[int, ...]) -> int:
-    size = max(len(left), len(right))
-    left_parts = left + (0,) * (size - len(left))
-    right_parts = right + (0,) * (size - len(right))
-    if left_parts < right_parts:
-        return -1
-    if left_parts > right_parts:
-        return 1
-    return 0
-
-
-def _matches_version_constraint(version: str, constraint: str) -> bool:
-    current = _parse_version(version)
-    for operator, expected in _parse_version_constraint(constraint):
-        comparison = _compare_versions(current, expected)
-        if operator == ">=" and comparison < 0:
-            return False
-        if operator == ">" and comparison <= 0:
-            return False
-        if operator == "<=" and comparison > 0:
-            return False
-        if operator == "<" and comparison >= 0:
-            return False
-        if operator in {"=", "=="} and comparison != 0:
-            return False
-    return True

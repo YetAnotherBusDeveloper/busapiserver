@@ -319,7 +319,12 @@ def list_links_for_account(settings: Settings, *, account_id: int) -> list[dict[
             """,
             (account_id,),
         ).fetchall()
-    return [link_payload(_row_to_link(row)) for row in rows]
+        return [
+            {**link_payload(_row_to_link(row)), "active": _account_owns_identity(
+                connection, account_id=account_id, provider="discord", provider_user_id=row["external_user_id"]
+            )}
+            for row in rows
+        ]
 
 
 def link_payload(link: IntegrationLink) -> dict[str, Any]:
@@ -451,12 +456,17 @@ def release_links(connection: sqlite3.Connection, link_ids: list[int], *, now: i
       (A message already being sent cannot be recalled.)
     * Reminders lose their Discord channel; one that had only Discord is
       switched off and says why. Their app push channel is untouched.
-    * Trip requests carry on on the phone; their status is no longer relayed
-      because ``events.enqueue_event`` refuses a link that is not in force.
+    * Unfinished requests cannot be opened from old notifications. Tracking
+      already started stays local and is never remotely stopped.
     """
     ids = sorted({int(link_id) for link_id in link_ids})
     if not ids:
         return
+    connection.execute(
+        f"""UPDATE trip_requests SET status='cancelled', updated_at=?
+            WHERE source_link_id IN ({_placeholders(ids)}) AND status IN ('pending','delivered','opened')""",
+        (now, *ids),
+    )
     connection.execute(
         f"""
         UPDATE integration_events

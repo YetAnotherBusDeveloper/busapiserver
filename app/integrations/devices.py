@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
 from app.config import Settings
 from app.db import get_connection
+from app.push_registry import PLATFORMS, installation_hash
 
 from .common import IntegrationError, dumps, loads_object, now_seconds
-from .push import PUSH_PLATFORMS
 
 # What a device may declare about itself. Permission *state* only; never a
 # location. "confirm": it can start trip tracking once the user taps a
-# notification or accepts a foreground prompt. "auto" is reserved for a
-# future build without a tap (Android with all-the-time location; not implemented).
-TRIP_TRACKING_MODES = ("none", "confirm", "auto")
-_ALLOWED_CAPABILITY_KEYS = {"trip_tracking", "notifications", "app_version"}
+# notification or accepts a foreground prompt. No platform may claim "auto".
+TRIP_TRACKING_MODES = ("none", "confirm")
+_ALLOWED_CAPABILITY_KEYS = {"trip_tracking", "notifications", "app_version", "language"}
 # A native app renews this declaration on foreground entry, not on generic
 # account activity. Old installations, including a downgrade, age out.
 FOREGROUND_TRIP_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -41,6 +41,10 @@ def normalize_capabilities(raw: Any) -> dict[str, Any]:
         result["notifications"] = raw["notifications"]
     if "app_version" in raw:
         result["app_version"] = f"{raw['app_version']}".strip()[:40]
+    if "language" in raw:
+        if raw["language"] not in ("zh", "en"):
+            raise IntegrationError(422, "invalid_capabilities", "Unsupported notification language.")
+        result["language"] = raw["language"]
     return result
 
 
@@ -49,47 +53,103 @@ def register_device_push(
     *,
     account_id: int,
     device_id: int,
+    token_id: int,
     token: str,
     platform: str,
     capabilities: dict[str, Any],
+    installation_key: str | None = None,
+    target_kind: str = "token",
 ) -> dict[str, Any]:
     normalized_token = (token or "").strip()
     normalized_platform = (platform or "").strip().lower()
     if not normalized_token or len(normalized_token) > 4096:
         raise IntegrationError(422, "invalid_push_token", "Push token must not be empty.")
-    if normalized_platform not in PUSH_PLATFORMS:
+    if normalized_platform not in PLATFORMS:
         raise IntegrationError(422, "unsupported_platform", "Unsupported push platform.")
+    if capabilities.get("notifications") is False:
+        raise IntegrationError(422, "notifications_disabled", "Unregister when notifications are disabled.")
+    if normalized_platform == "web" and capabilities.get("trip_tracking", "none") != "none":
+        raise IntegrationError(422, "unsupported_platform", "Web cannot start a trip.")
     now = now_seconds()
-    with get_connection(settings.app_db_path) as connection:
-        # A token moves with the app install: if this device registered it
-        # under a previous account or another device row, that row goes.
-        connection.execute(
-            "DELETE FROM account_device_push WHERE token = ? AND device_id != ?",
-            (normalized_token, device_id),
-        )
+    with get_connection(settings.app_db_path) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if not connection.execute(
+            """SELECT 1 FROM account_device_tokens t
+               JOIN account_devices d ON d.id=t.device_id AND d.account_id=t.account_id
+               WHERE t.id=? AND t.account_id=? AND t.device_id=? AND t.revoked_at IS NULL""",
+            (token_id, account_id, device_id),
+        ).fetchone():
+            raise IntegrationError(401, "auth_required", "Sign in again to register this device.")
+        registration = connection.execute(
+            "SELECT platform, installation_hash, target_kind FROM announcement_push_tokens WHERE token=?",
+            (normalized_token,),
+        ).fetchone()
+        # Legacy Android/Web may bind an unclaimed registration. Once keyed,
+        # knowing a token alone is insufficient, even via the legacy API.
+        key_hash = installation_hash(installation_key)
+        if (
+            (normalized_platform == "ios" and not key_hash)
+            or (key_hash and not registration)
+            or (
+                registration
+                and (
+                    registration["platform"] != normalized_platform
+                    or registration["target_kind"] != target_kind
+                    or registration["installation_hash"] != key_hash
+                )
+            )
+            or connection.execute(
+                "SELECT 1 FROM account_device_push WHERE token=? AND token_id != ?",
+                (normalized_token, token_id),
+            ).fetchone()
+        ):
+            raise IntegrationError(409, "push_conflict", "Registration unavailable.")
+        # A signed-in Android/Web upgrade can also retire its old anonymous
+        # registration. Never infer a match by account alone, device name or IP.
+        if target_kind == "fid":
+            connection.execute(
+                """DELETE FROM announcement_push_tokens WHERE target_kind='token' AND token IN (
+                    SELECT token FROM account_device_push WHERE token_id=? AND device_id=? AND platform=?
+                        AND target_kind='token')""",
+                (token_id, device_id, normalized_platform),
+            )
         connection.execute(
             """
             INSERT INTO account_device_push
-                (device_id, account_id, token, platform, capabilities_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (device_id, account_id, token, platform, capabilities_json, created_at, updated_at, token_id, revision,
+                 target_kind)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(device_id) DO UPDATE SET
                 account_id = excluded.account_id,
                 token = excluded.token,
+                target_kind = excluded.target_kind,
                 platform = excluded.platform,
                 capabilities_json = excluded.capabilities_json,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                token_id = excluded.token_id,
+                revision = excluded.revision
             """,
-            (device_id, account_id, normalized_token, normalized_platform, dumps(capabilities), now, now),
+            (
+                device_id,
+                account_id,
+                normalized_token,
+                normalized_platform,
+                dumps(capabilities),
+                now,
+                now,
+                token_id,
+                uuid4().hex,
+                target_kind,
+            ),
         )
-        connection.commit()
     return {"ok": True, "platform": normalized_platform, "capabilities": capabilities}
 
 
-def unregister_device_push(settings: Settings, *, account_id: int, device_id: int) -> bool:
+def unregister_device_push(settings: Settings, *, account_id: int, device_id: int, token_id: int) -> bool:
     with get_connection(settings.app_db_path) as connection:
         cursor = connection.execute(
-            "DELETE FROM account_device_push WHERE device_id = ? AND account_id = ?",
-            (device_id, account_id),
+            "DELETE FROM account_device_push WHERE device_id = ? AND account_id = ? AND token_id = ?",
+            (device_id, account_id, token_id),
         )
         connection.commit()
     return cursor.rowcount > 0
@@ -140,7 +200,7 @@ def list_device_targets(settings: Settings, *, account_id: int) -> list[dict[str
             FROM account_devices d
             JOIN account_device_tokens t ON t.device_id = d.id AND t.account_id = d.account_id
                 AND t.revoked_at IS NULL
-            LEFT JOIN account_device_push p ON p.device_id = d.id AND p.account_id = d.account_id
+            LEFT JOIN account_device_push p ON p.device_id = d.id AND p.account_id = d.account_id AND p.token_id = t.id
             LEFT JOIN account_foreground_trip_devices f ON f.token_id = t.id
                 AND MIN(f.updated_at, d.last_seen_at) > ?
             WHERE d.account_id = ?
@@ -152,9 +212,8 @@ def list_device_targets(settings: Settings, *, account_id: int) -> list[dict[str
     for row in rows:
         capabilities = loads_object(row["capabilities_json"])
         push_platform = row["push_platform"]
-        trip_mode = capabilities.get("trip_tracking", "none") if push_platform else "none"
-        if not push_platform and row["foreground_platform"]:
-            trip_mode = "confirm"
+        confirm = push_platform in ("android", "ios") and capabilities.get("trip_tracking") == "confirm"
+        trip_mode = "confirm" if confirm or row["foreground_platform"] else "none"
         targets.append(
             {
                 "device_id": str(row["id"]),
@@ -163,7 +222,7 @@ def list_device_targets(settings: Settings, *, account_id: int) -> list[dict[str
                 "push_platform": push_platform,
                 "can_receive_reminders": bool(push_platform),
                 "trip_tracking": trip_mode,
-                "can_start_trip": trip_mode in {"confirm", "auto"},
+                "can_start_trip": trip_mode == "confirm",
             }
         )
     return targets

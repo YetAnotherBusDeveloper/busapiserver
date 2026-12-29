@@ -197,6 +197,9 @@ class Settings:
     apple_sign_in_key_id: str | None = None
     apple_sign_in_private_key: str | None = None
     apns_topic: str = "tw.avianjay.taiwanbus.flutter"
+    # Admission gate for the rollout, not a kill switch for existing devices.
+    fcm_ios_enrollment_enabled: bool = False
+    legacy_apns_enabled: bool = True
     fcm_project_id: str = "yabus-111c1"
     fcm_service_account_json: str | None = None
     fcm_service_account_json_path: str | None = None
@@ -360,6 +363,8 @@ class Settings:
             apple_sign_in_key_id=os.getenv("APPLE_SIGN_IN_KEY_ID", "").strip() or None,
             apple_sign_in_private_key=_load_apple_private_key(),
             apns_topic=os.getenv("APNS_TOPIC", "tw.avianjay.taiwanbus.flutter").strip(),
+            fcm_ios_enrollment_enabled=_env_bool(os.getenv("FCM_IOS_ENROLLMENT_ENABLED"), False),
+            legacy_apns_enabled=_env_bool(os.getenv("LEGACY_APNS_ENABLED"), True),
             app_public_base_url=os.getenv(
                 "APP_PUBLIC_BASE_URL",
                 "https://busapp.avianjay.sbs",

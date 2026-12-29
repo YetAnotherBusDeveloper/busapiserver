@@ -10,10 +10,14 @@ import threading
 import time
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette_compress import CompressMiddleware
 
+from app.announcement_push import AnnouncementDispatcher
 from app.api.admin import router as admin_router
 from app.api.analytics import router as analytics_router
 from app.api.announcements import router as announcements_router
@@ -360,6 +364,12 @@ def _start_services(app: FastAPI, cleanup: contextlib.AsyncExitStack) -> Cluster
         eta_observations.start()
         cleanup.push_async_callback(asyncio.to_thread, eta_observations.close)
 
+    dispatcher = AnnouncementDispatcher(settings) if cluster.is_app_data_authority else None
+    app.state.announcement_dispatcher = dispatcher
+    if dispatcher:
+        dispatcher.start()
+        cleanup.push_async_callback(asyncio.to_thread, dispatcher.stop)
+
     # Arrival reminders and remote trip-request expiry write app data, so only
     # the app-data authority runs them (a replica copy would double-deliver).
     integration_engine = (
@@ -459,6 +469,17 @@ def create_app(
     app.state.settings = settings
     app.state.cluster_config = cluster_config
     app.state.cluster_options = cluster_options
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # Pydantic error inputs can contain the token, installation key or
+        # even the entire JSON object. Never echo them through the proxy.
+        path = request.url.path.rstrip("/")
+        if path.startswith("/api/v1/push/") or path == "/api/v1/account/devices/current/push":
+            return JSONResponse(
+                {"detail": "Invalid push registration."}, status_code=422, headers={"Cache-Control": "no-store"}
+            )
+        return await request_validation_exception_handler(request, exc)
 
     # Innermost: decides per request whether a replica forwards it to the
     # primary. CORS, logging and compression all wrap it, so forwarded

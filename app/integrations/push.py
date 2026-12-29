@@ -1,27 +1,25 @@
-"""FCM to one account's own devices (``account_device_push``).
-
-Reuses the service-account handling of :mod:`app.fcm` (announcements). Every
-message carries both a ``notification`` (so Android shows it while the app is
-in the background, and tapping it is a user interaction -- the one thing that
-may start a location foreground service from the background on Android 14+)
-and ``data`` with ``type`` / ``link`` for the app to route the tap.
-"""
+"""Resolve recipients from live account sessions; use the same FCM transport as broadcasts."""
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
-
-import requests
+from typing import Any
 
 from app import fcm
 from app.config import Settings
 from app.db import get_connection
-from app.logging_utils import get_logger
+from app.push_payloads import build_message
+from app.push_registry import PLATFORMS
 
-LOGGER = get_logger("integrations.push")
+from .common import loads_object
+from .links import DISCORD_CLIENT_ID, SCOPE_TRIPS_WRITE, authorized_link
 
-PUSH_PLATFORMS = ("android", "web")
+# Existing in-process consumers (including yabus-discord-bot's ASGI contract
+# suite) can inject a synchronous sender. Production always uses app.fcm.
+ACCESS_TOKEN_PROVIDER: Callable | None = None
+SENDER: Callable | None = None
 
 
 @dataclass(frozen=True)
@@ -33,108 +31,81 @@ class PushResult:
     @property
     def status(self) -> str:
         if self.sent:
-            return "sent"
+            return "sent"  # Provider acceptance only, never a device result.
         if self.skipped_reason:
             return f"skipped:{self.skipped_reason}"
         return "failed"
 
 
-def _http_send(settings: Settings, access_token: str, message: dict[str, Any]) -> tuple[bool, str, str]:
-    endpoint = f"https://fcm.googleapis.com/v1/projects/{settings.fcm_project_id}/messages:send"
-    try:
-        response = requests.post(
-            endpoint,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json; charset=utf-8",
-            },
-            json={"message": message},
-            timeout=15,
-        )
-    except requests.RequestException as exc:
-        return False, "", str(exc)
-    if response.ok:
-        return True, "", ""
-    code, text = fcm._extract_fcm_error(response)
-    return False, code, text
-
-
-def _default_access_token(settings: Settings) -> tuple[str | None, str | None]:
-    if not fcm._has_service_account_credentials(settings):
-        return None, "not_configured"
-    return fcm._build_access_token(settings)
-
-
-# Replaceable in tests: (settings) -> (token|None, error|None) and
-# (settings, access_token, message) -> (ok, error_code, error_message).
-ACCESS_TOKEN_PROVIDER: Callable[[Settings], tuple[str | None, str | None]] = _default_access_token
-SENDER: Callable[[Settings, str, dict[str, Any]], tuple[bool, str, str]] = _http_send
-
-
-def build_message(
-    settings: Settings,
-    *,
-    token: str,
-    platform: str,
-    kind: str,
-    title: str,
-    body: str,
-    link_path: str,
-    data: dict[str, str],
-    collapse_key: str,
-    ttl_seconds: int,
-) -> dict[str, Any]:
-    link = f"{settings.app_public_base_url}/{link_path.lstrip('/')}"
-    payload = {"type": kind, "title": title, "body": body, "link": link_path, **data}
-    message: dict[str, Any] = {"token": token, "data": {k: f"{v}" for k, v in payload.items()}}
-    if platform == "android":
-        message["notification"] = {"title": title, "body": body}
-        message["android"] = {
-            "priority": "high",
-            "ttl": f"{max(1, ttl_seconds)}s",
-            "collapse_key": collapse_key[:100],
-            "notification": {
-                "click_action": "FLUTTER_NOTIFICATION_CLICK",
-                "tag": collapse_key[:100],
-                "channel_id": "yabus_remote",
-            },
-        }
-    else:
-        message["webpush"] = {
-            "headers": {"Urgency": "high", "TTL": str(max(1, ttl_seconds))},
-            "fcm_options": {"link": link},
-            "notification": {
-                "title": title,
-                "body": body,
-                "tag": collapse_key[:100],
-                "icon": f"{settings.app_public_base_url}/icons/Icon-192.png",
-                "data": {"link": link, "type": kind},
-            },
-        }
-    return message
-
-
 def device_push_entries(
     settings: Settings, *, account_id: int, device_ids: list[int] | None = None
 ) -> list[dict[str, Any]]:
+    if device_ids == []:
+        return []  # Only None means all devices.
     query = """
-        SELECT p.device_id, p.token, p.platform
+        SELECT p.device_id, p.token, p.platform, p.capabilities_json, p.token_id, p.target_kind,
+               p.revision AS account_revision, a.revision AS announcement_revision
         FROM account_device_push p
         JOIN account_devices d ON d.id = p.device_id AND d.account_id = p.account_id
-        JOIN account_device_tokens t ON t.device_id = d.id AND t.revoked_at IS NULL
+        JOIN account_device_tokens t ON t.device_id = d.id AND t.account_id=d.account_id
+            AND t.id=p.token_id AND t.revoked_at IS NULL
+        LEFT JOIN announcement_push_tokens a ON a.token=p.token
         WHERE p.account_id = ?
     """
-    params: list[Any] = [account_id]
+    params = [account_id]
     if device_ids:
         query += f" AND p.device_id IN ({','.join('?' for _ in device_ids)})"
         params.extend(device_ids)
     with get_connection(settings.app_db_path) as connection:
         rows = connection.execute(query, params).fetchall()
     return [
-        {"device_id": int(row["device_id"]), "token": row["token"], "platform": row["platform"]}
+        dict(row)
         for row in rows
-        if row["platform"] in PUSH_PLATFORMS
+        if row["platform"] in PLATFORMS
+        and loads_object(row["capabilities_json"]).get("notifications") is not False
     ]
+
+
+def _active(settings: Settings, entry: dict, account_id: int, kind: str, data: dict) -> bool:
+    """Recheck cancellation, logout and rotation after queuing or backoff."""
+    with get_connection(settings.app_db_path) as db:
+        if not db.execute(
+            """SELECT 1 FROM account_device_push p JOIN account_device_tokens t ON t.id=p.token_id
+               JOIN account_devices d ON d.id=p.device_id AND d.account_id=p.account_id
+               WHERE p.account_id=? AND p.device_id=? AND p.token=? AND p.revision=?
+                 AND t.revoked_at IS NULL AND t.device_id=d.id AND t.account_id=d.account_id""",
+            (account_id, entry["device_id"], entry["token"], entry["account_revision"]),
+        ).fetchone():
+            return False
+        if kind == "trip_request":
+            row = db.execute(
+                """SELECT source_client, source_link_id FROM trip_requests
+                   WHERE id=? AND account_id=? AND target_device_id=? AND target_token_id=?
+                     AND status IN ('pending','delivered') AND expires_at>?""",
+                (data["request_id"], account_id, entry["device_id"], entry["token_id"], int(time.time())),
+            ).fetchone()
+            return bool(
+                row
+                and (
+                    row["source_client"] != DISCORD_CLIENT_ID
+                    or authorized_link(
+                        db,
+                        link_id=row["source_link_id"],
+                        client_id=DISCORD_CLIENT_ID,
+                        account_id=account_id,
+                        scope=SCOPE_TRIPS_WRITE,
+                    )
+                )
+            )
+        reminder = db.execute(
+            "SELECT channels, last_fired_at FROM arrival_reminders WHERE id=? AND account_id=?",
+            (data["reminder_id"], account_id),
+        ).fetchone()
+        return bool(
+            reminder
+            and "app" in reminder["channels"].split(",")
+            and str(reminder["last_fired_at"]) == data["fired_at"]
+        )
 
 
 def send_to_devices(
@@ -149,50 +120,55 @@ def send_to_devices(
     data: dict[str, str],
     collapse_key: str,
     ttl_seconds: int,
+    expires_at: int | None = None,
+    english: tuple[str, str] | None = None,
 ) -> PushResult:
     entries = device_push_entries(settings, account_id=account_id, device_ids=device_ids)
+    if kind == "trip_request":
+        entries = [
+            entry
+            for entry in entries
+            if entry["platform"] in ("android", "ios")
+            and loads_object(entry["capabilities_json"]).get("trip_tracking") == "confirm"
+        ]
     if not entries:
         return PushResult(sent=0, failed=0, skipped_reason="no_push_device")
-    access_token, _ = ACCESS_TOKEN_PROVIDER(settings)
-    if access_token is None:
-        LOGGER.warning("account push skipped: FCM access token unavailable")
-        return PushResult(sent=0, failed=0, skipped_reason="push_not_configured")
+    deadline = expires_at or int(time.time()) + ttl_seconds
 
-    sent = failed = 0
-    invalid: list[tuple[int, int, str]] = []
-    for entry in entries:
-        message = build_message(
+    def build(entry: dict, ttl: int) -> dict | None:
+        if not _active(settings, entry, account_id, kind, data):
+            return None
+        text = (title, body)
+        if english and loads_object(entry["capabilities_json"]).get("language") == "en":
+            text = english
+        return build_message(
             settings,
             token=entry["token"],
             platform=entry["platform"],
             kind=kind,
-            title=title,
-            body=body,
+            target_kind=entry["target_kind"],
+            title=text[0],
+            body=text[1],
             link_path=link_path,
             data=data,
             collapse_key=collapse_key,
-            ttl_seconds=ttl_seconds,
+            ttl_seconds=ttl,
+            expires_at=deadline,
         )
-        try:
-            ok, code, _ = SENDER(settings, access_token, message)
-        except Exception as exc:
-            # Do not expose raw transport errors or stop delivery to other devices.
-            LOGGER.warning("account push failed device=%s error=%s", entry["device_id"], type(exc).__name__)
-            failed += 1
-            continue
-        if ok:
-            sent += 1
-            continue
-        failed += 1
-        LOGGER.warning("account push failed device=%s code=%s", entry["device_id"], code or "unknown")
-        if code in {"UNREGISTERED", "NOT_FOUND"}:
-            invalid.append((account_id, entry["device_id"], entry["token"]))
-    if invalid:
-        # The app may have rotated the token while the FCM request was in flight.
-        with get_connection(settings.app_db_path) as connection:
-            connection.executemany(
-                "DELETE FROM account_device_push WHERE account_id = ? AND device_id = ? AND token = ?",
-                invalid,
-            )
-            connection.commit()
-    return PushResult(sent=sent, failed=failed)
+
+    def custom_authorize(config: Settings, **_) -> str | None:
+        return ACCESS_TOKEN_PROVIDER(config)[0]
+
+    def custom_send(config: Settings, bearer: str, message: dict) -> tuple[str | None, None]:
+        ok, code, _ = SENDER(config, bearer, message)
+        return (None if ok else code or "DELIVERY_ERROR"), None
+
+    result = fcm.deliver(
+        settings,
+        entries,
+        build,
+        expires_at=deadline,
+        authorize=custom_authorize if ACCESS_TOKEN_PROVIDER else None,
+        send=custom_send if SENDER else None,
+    )
+    return PushResult(result["sent"], result["failed"], "push_not_configured" if result["skipped"] else None)
