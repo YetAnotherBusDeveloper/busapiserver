@@ -22,6 +22,7 @@ from app.api.auth import router as auth_router
 from app.api.feedback import router as feedback_router
 from app.api.legal import router as legal_router
 from app.api.push import router as push_router
+from app.api.public_bus import router as public_bus_router
 from app.api.routes import WEB_ROOT, router
 from app.api.metro import router as metro_router
 from app.api.rail import router as rail_router
@@ -477,6 +478,11 @@ def create_app(
         try:
             with request_budget(settings.realtime_request_budget_seconds):
                 response = await call_next(request)
+            if path.rstrip("/") in {
+                "/auth", "/auth/complete", "/account",
+                "/api/v1/privacy-policy", "/api/v1/terms-of-service",
+            }:
+                response.headers["X-Robots-Tag"] = "noindex"
             status_code = response.status_code
         except Exception:
             duration_ms = (time.perf_counter() - started_at) * 1000
@@ -515,6 +521,7 @@ def create_app(
     app.include_router(legal_router)
     app.include_router(push_router)
     app.include_router(integrations_router)
+    app.include_router(public_bus_router)
     app.include_router(router)
     app.include_router(city_buses_router)
     app.include_router(metro_router)

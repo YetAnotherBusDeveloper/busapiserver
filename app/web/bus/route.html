@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block action %}<a class="nav-cta" href="{{ app_url }}{{ route_link }}">用 YaBus 開啟 ↗</a>{% endblock %}
+{% block content %}
+  <div class="headline">
+    <div>
+      <h1>{{ heading }}</h1>
+      {% if operators %}<p class="summary">營運業者　{{ operators | join('、') }}</p>{% endif %}
+    </div>
+    <div class="live" data-nosnippet>
+      <button hidden id="arrivals" class="button button-primary"
+              data-url="{{ realtime_url }}" data-max-age="{{ max_age }}">查即時到站</button>
+      <p role="status" id="updated"></p>
+    </div>
+  </div>
+  {% if paths | length > 1 %}
+    <nav class="jump" aria-label="跳至行駛方向">
+      {% for path in paths %}
+        <a href="#path-{{ path.pathid }}">{{ path.name or path.stops[-1].name }} ↓</a>
+      {% endfor %}
+    </nav>
+  {% endif %}
+  <div class="directions">
+    {% for path in paths %}
+      <section id="path-{{ path.pathid }}" data-path="{{ path.pathid }}">
+        <h2>{{ path.stops[0].name }} <span>→</span> {{ path.stops[-1].name }}</h2>
+        <p class="summary">{{ path.name }} · {{ path.stops | length }} 站</p>
+        {% if path.pathid in schedules %}
+          <details>
+            <summary>時刻表與班次</summary>
+            <dl>
+              {% for days, kind, times in schedules[path.pathid] %}
+                <dt>{{ days }} · {{ kind }}</dt>
+                <dd>{{ times | join('、') }}</dd>
+              {% endfor %}
+            </dl>
+            <small>班次如有異動，以營運業者公告為準。</small>
+          </details>
+        {% endif %}
+        <ol class="stops">
+          {% for stop in path.stops %}
+            <li><span>{{ stop.name }}</span><span data-stop="{{ stop.stopid }}" data-nosnippet></span></li>
+          {% endfor %}
+        </ol>
+        <a class="text-link" href="#main">回到路線頂端 ↑</a>
+      </section>
+    {% endfor %}
+  </div>
+{% endblock %}

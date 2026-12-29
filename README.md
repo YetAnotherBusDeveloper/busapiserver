@@ -584,6 +584,22 @@ TDX 的台中 ETA 曾在 2026-11/12 整整空白約 25 小時，所有台中路�
 
 狀態端點多了 `accuracy_windows`、`accuracy_arrivals`、`accuracy_samples`、`accuracy_failures`、`accuracy_lease_held_elsewhere`（因為別的 worker 在算而跳過的次數）與 `last_accuracy_at`，一樣只屬於回答的那個 worker。
 
+## 公開公車路線頁與 Sitemap
+
+首頁的「依縣市瀏覽公車路線」連到 `/bus`，再由縣市目錄（例如 `/bus/taichung`）進入 `/bus/{city}/{routeid}`。縣市代碼沿用 TDX 城市英文名稱的小寫形式，公路客運使用 `intercity`。請從目錄取得連結，路線顯示名稱可能重複，網址使用資料庫中的正規 ID。合併方向留下的別名以 301 導向正規頁。
+
+FastAPI 在每個節點用 Jinja2 渲染本機靜態資料。頁面包含至少有兩站的方向、站序、營運業者與可辨識的起站發車時間或班距。按「查即時到站」才會呼叫既有即時 API。尚未同步時，目錄與 Sitemap 回傳 503 和 `Retry-After`，請先檢查靜態同步或 replica 快照。
+
+部署時在每個節點更新 `requirements.txt` 的依賴，並一併部署 `app/web/bus/` 與 `app/web/landing-assets/`。不需要新增環境變數或執行資料庫遷移。正式站沿用 `AUTH_PUBLIC_BASE_URL=https://bus.avianjay.sbs` 與 `APP_PUBLIC_BASE_URL=https://busapp.avianjay.sbs`，請確認各節點設定一致。自架到其他網域時，首頁、關於和法律頁的靜態 canonical 與分享網址也要一起改。
+
+部署後驗收
+
+1. 由公開網域讀取 `/robots.txt` 與 `/sitemap.xml`，確認回應為 200、內容為正確的純文字與 XML，且未被代理層的機器人驗證頁或規則取代。
+2. 從目錄抽查兩個縣市和公路客運的路線，停用 JavaScript 仍須看得到站序。重新啟用後測試即時到站與開啟 App。
+3. 在 Google Search Console 提交 `https://bus.avianjay.sbs/sitemap.xml`，再用網址審查測試一條路線。超過 50,000 個網址時，主檔會自動改為分檔索引。資料同步後不需逐條重新提交。
+
+本機執行 `python -m pytest -q test_public_bus.py test_brand_page.py`。已安裝 Playwright 與 Chromium 時，可設 `RUN_BUS_BROWSER_TESTS=1` 加跑手機版互動測試，也可用 `BUS_TEST_BROWSER_EXECUTABLE` 指定 Chromium 執行檔。
+
 ## API 端點
 
 所有端點皆掛在同一個 FastAPI 應用下，完整、即時的請求／回應規格請直接查看：

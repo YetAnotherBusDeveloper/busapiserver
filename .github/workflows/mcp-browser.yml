@@ -22,6 +22,10 @@ jobs:
         run: python -m pip install -r requirements.txt pytest playwright
       - name: Install Chromium
         run: python -m playwright install --with-deps chromium
+      - name: Check public bus pages, structured data and mobile arrivals
+        env:
+          RUN_BUS_BROWSER_TESTS: '1'
+        run: python -m pytest test_public_bus.py test_brand_page.py test_legal_api.py -q
       - name: Exercise OAuth forms in Chromium and the API
         env:
           RUN_MCP_BROWSER_TESTS: '1'
