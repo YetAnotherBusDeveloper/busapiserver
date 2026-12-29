@@ -38,12 +38,22 @@ from app.integrations import push as push_module
 from app.integrations.common import install_error_handler
 from app.integrations.devices import FOREGROUND_TRIP_TTL_SECONDS
 from app.integrations.engine import IntegrationEngine
-from app.integrations.events import LEASE_SECONDS, MAX_ATTEMPTS, ack_events, lease_events
+from app.integrations.events import (
+    LEASE_SECONDS,
+    MAX_ATTEMPTS,
+    ack_events,
+    lease_events,
+)
 from app.integrations.reminders import TAIPEI, estimate_for_stop, evaluate_reminders
 from app.integrations.service_auth import hash_service_token
 from app.integrations.transit import app_route_key, app_route_path, app_stop_id
 from app.integrations.trips import expire_trip_requests
-from app.rate_limit import RATE_LIMIT_REQUESTS, check_rate_limit, request_rate_limit_key, reset_rate_limit_state
+from app.rate_limit import (
+    RATE_LIMIT_REQUESTS,
+    check_rate_limit,
+    request_rate_limit_key,
+    reset_rate_limit_state,
+)
 from app.sync_realtime import RealtimeService
 from app.tdx_client import TDXJSONResponse
 from test_account_sync_api import _settings
@@ -681,7 +691,7 @@ class TripRequestTests(IntegrationApiTestBase):
         response = Mock(ok=False, status_code=503)
         response.json.return_value = ["temporarily unavailable"]
         push_module.fcm.send_one = self._original_sender
-        with patch.object(push_module.fcm.requests, "post", return_value=response), patch("app.fcm.time.sleep"):
+        with patch.object(push_module.fcm.requests.Session, "post", return_value=response), patch("app.fcm.time.sleep"):
             result = self.create()
         self.assertEqual(result.status_code, 201)
         self.assertEqual(self.push_result(result.json())["push_status"], "failed")

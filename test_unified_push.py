@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -20,7 +21,7 @@ from app import fcm
 from app.announcement_push import AnnouncementDispatcher, send_announcement_push
 from app.api.push import router as push_router
 from app.auth_service import authenticate_token, revoke_token
-from app.db import get_connection, init_app_db
+from app.db import get_connection, init_app_db, migrate_app_tables_from_main
 from app.integrations.events import lease_events
 from app.integrations.push import device_push_entries
 from app.integrations.reminders import evaluate_reminders
@@ -61,7 +62,7 @@ class TransportTests(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=8) as pool:
                 self.assertEqual(set(pool.map(fcm.access_token, [self.settings] * 20)), {"first"})
             with patch(
-                "app.fcm.requests.post", side_effect=[response(401, "UNAUTHENTICATED"), response(200)]
+                "app.fcm.requests.Session.post", side_effect=[response(401, "UNAUTHENTICATED"), response(200)]
             ):
                 result = self.deliver()
             self.assertEqual(result["sent"], 1)
@@ -81,6 +82,7 @@ class TransportTests(unittest.TestCase):
             (429, "QUOTA_EXCEEDED", 60),
             (503, "UNAVAILABLE", 12),
             (500, "INTERNAL", 12),
+            (503, "UNREGISTERED", 12),
             (404, None, None),
             (400, "INVALID_ARGUMENT", None),
             (401, "THIRD_PARTY_AUTH_ERROR", None),
@@ -89,7 +91,9 @@ class TransportTests(unittest.TestCase):
             with (
                 self.subTest(status=status, code=code),
                 patch("app.fcm.access_token", return_value="mock"),
-                patch("app.fcm.requests.post", return_value=response(status, code, retry="12")) as post,
+                patch(
+                    "app.fcm.requests.Session.post", return_value=response(status, code, retry="12")
+                ) as post,
                 patch("app.fcm.time.sleep") as sleep,
             ):
                 result = self.deliver()
@@ -105,7 +109,7 @@ class TransportTests(unittest.TestCase):
         for failure in [response(429, retry="180"), ReadTimeout("private-installation")]:
             with (
                 patch("app.fcm.access_token", return_value="mock"),
-                patch("app.fcm.requests.post", side_effect=[failure]) as post,
+                patch("app.fcm.requests.Session.post", side_effect=[failure]) as post,
                 patch("app.fcm.time.sleep") as sleep,
             ):
                 self.assertNotIn("private-installation", json.dumps(self.deliver()))
@@ -158,6 +162,11 @@ class TransportTests(unittest.TestCase):
                     token TEXT PRIMARY KEY, platform TEXT CHECK(platform IN ('web','android')),
                     user_agent TEXT, created_at INTEGER, last_seen_at INTEGER);
                 INSERT INTO announcement_push_tokens VALUES ('old','android','agent',1,2);
+                DROP TABLE announcement_apns_tokens;
+                CREATE TABLE announcement_apns_tokens(
+                    token TEXT, environment TEXT, last_seen_ms INTEGER, PRIMARY KEY(token,environment));
+                INSERT INTO announcement_apns_tokens VALUES ('abba','production',300);
+                INSERT INTO announcement_apns_tokens VALUES ('abba','sandbox',300);
             """)
         with ThreadPoolExecutor(max_workers=3) as pool:
             list(pool.map(init_app_db, [self.settings.app_db_path] * 3))
@@ -167,10 +176,13 @@ class TransportTests(unittest.TestCase):
             platform="ios",
             user_agent=None,
             installation_key="1" * 64,
-            apns_digest="ab" * 32,
+            apns_digest=hashlib.sha256(b"abba").hexdigest(),
             environment="production",
         )
         with get_connection(self.settings.app_db_path) as db:
+            self.assertEqual(
+                [r[0] for r in db.execute("SELECT environment FROM announcement_apns_tokens")], ["sandbox"]
+            )
             self.assertEqual(db.execute("SELECT COUNT(*) FROM announcement_push_tokens").fetchone()[0], 2)
             self.assertEqual(
                 db.execute("SELECT last_seen_at FROM announcement_push_tokens WHERE token='old'").fetchone()[
@@ -204,6 +216,66 @@ class TransportTests(unittest.TestCase):
             },
         )
         self.assertEqual(closed.status_code, 503)
+
+    def test_splitting_legacy_db_backfills_digest_before_first_registration(self):
+        with get_connection(self.settings.db_path) as db, db:
+            db.executescript("""
+                CREATE TABLE announcement_apns_tokens(
+                    token TEXT, environment TEXT, last_seen_ms INTEGER, PRIMARY KEY(token, environment));
+                INSERT INTO announcement_apns_tokens VALUES ('abcd', 'sandbox', 300);
+            """)
+        self.assertTrue(migrate_app_tables_from_main(self.settings.db_path, self.settings.app_db_path))
+        with get_connection(self.settings.app_db_path) as db:
+            digest = db.execute("SELECT token_digest FROM announcement_apns_tokens").fetchone()[0]
+            self.assertEqual(digest, hashlib.sha256(b"abcd").hexdigest())
+
+    def test_failed_install_transaction_keeps_testflight_delivery(self):
+        with get_connection(self.settings.app_db_path) as db, db:
+            db.executescript("""
+                CREATE TRIGGER fail_test BEFORE INSERT ON announcement_push_tokens
+                BEGIN SELECT RAISE(ABORT,'simulated failed write'); END;
+            """)
+            db.execute(
+                """INSERT INTO announcement_apns_tokens (token, environment, last_seen_ms, token_digest)
+                   VALUES ('abcd', 'sandbox', 300, ?)""",
+                (hashlib.sha256(b"abcd").hexdigest(),),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            register_announcement_push_token(
+                self.settings.app_db_path,
+                token="synthetic",
+                platform="ios",
+                target_kind="fid",
+                user_agent=None,
+                installation_key="1" * 64,
+                apns_digest=hashlib.sha256(b"abcd").hexdigest(),
+                environment="sandbox",
+            )
+        with get_connection(self.settings.app_db_path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM announcement_apns_tokens").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM announcement_push_tokens").fetchone()[0], 0)
+
+    def test_broadcast_limits_workers_and_reuses_connections_across_batches(self):
+        entries = [{"token": str(i), "platform": "android"} for i in range(275)]
+        with (
+            patch("app.fcm.access_token", return_value="mock"),
+            patch("app.fcm.requests.Session", autospec=True) as sessions,
+        ):
+            sender = sessions.return_value.__enter__.return_value.post
+            sender.return_value = response(200)
+            result = fcm.deliver(
+                self.settings,
+                entries,
+                lambda row, ttl: {"token": row["token"]},
+                expires_at=int(time.time()) + 500,
+            )
+        self.assertEqual(result["sent"], len(entries))
+        self.assertLessEqual(sessions.call_count, 8)
+        self.assertEqual(sessions.return_value.__exit__.call_count, sessions.call_count)
+        self.assertCountEqual(
+            [call.kwargs["json"]["message"]["token"] for call in sender.call_args_list],
+            [entry["token"] for entry in entries],
+        )
 
     def test_concurrent_dispatch_claims_once_and_expiry_skips_provider(self):
         with get_connection(self.settings.app_db_path) as db, db:
@@ -341,6 +413,54 @@ class AppleIntegrationTests(IntegrationApiTestBase):
         self.assertFalse(self.targets()[0]["can_start_trip"])
         self.register()
         self.client.request("DELETE", self.public, json={"installation_key": "1" * 64})
+        self.assertFalse(self.targets()[0]["can_receive_reminders"])
+
+    def test_pausing_enrollment_allows_existing_rotation_but_not_new_migrations(self):
+        self.register()
+        self.app.state.settings = replace(self.settings, fcm_ios_enrollment_enabled=False)
+        self.install["fid"] = "rotated"
+        self.register()
+        other = dict(self.install, fid="another", installation_key="2" * 64)
+        self.assertEqual(self.client.post(self.public, json={**other, **self.metadata}).status_code, 503)
+        self.assertEqual(self.request().status_code, 201)
+        self.assertEqual(self.sent_messages[0]["fid"], "rotated")
+
+    def test_legacy_device_binding_migration_owns_only_still_active_login(self):
+        self.register_alice_push()
+        with get_connection(self.settings.app_db_path) as db, db:
+            db.executescript("""
+                DROP TRIGGER revoke_device_push;
+                ALTER TABLE account_device_push RENAME TO saved;
+                CREATE TABLE account_device_push AS
+                    SELECT device_id, account_id, token, platform, capabilities_json, created_at, updated_at
+                    FROM saved;
+                DROP TABLE saved;
+                INSERT INTO account_device_push VALUES (999, 998, 'expired','web','{}',1,1);
+            """)
+        init_app_db(self.settings.app_db_path)
+        init_app_db(self.settings.app_db_path)
+        with get_connection(self.settings.app_db_path) as db:
+            [row] = db.execute("SELECT * FROM account_device_push").fetchall()
+            self.assertEqual(row["token"], "fcm-alice")
+            self.assertEqual(row["target_kind"], "token")
+            self.assertIsNotNone(row["token_id"])
+        self.assertTrue(self.targets()[0]["can_start_trip"])
+
+    def test_invalid_response_cannot_orphan_an_account_that_bound_during_the_send(self):
+        self.register()
+        self.client.delete(self.account, headers=self.device(self.alice))
+
+        def bind(*args):
+            self.client.put(self.account, headers=self.device(self.alice), json={**self.install, **self.caps})
+            return "UNREGISTERED", None
+
+        with patch.object(fcm, "send_one", side_effect=bind):
+            result = send_announcement_push(self.settings, {"id": "rebound"})
+        self.assertEqual(result["invalidated"], 0)
+        self.assertTrue(self.targets()[0]["can_receive_reminders"])
+        self.client.request(
+            "DELETE", self.public, json={"installation_key": self.install["installation_key"]}
+        )
         self.assertFalse(self.targets()[0]["can_receive_reminders"])
 
     def test_discord_selects_ios_pending_open_start_idempotent_ack(self):

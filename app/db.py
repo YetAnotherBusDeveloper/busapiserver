@@ -897,6 +897,8 @@ def migrate_app_tables_from_main(main_db_path: str | Path, app_db_path: str | Pa
                     f"INSERT OR IGNORE INTO {table} ({cols_csv}) VALUES ({placeholders})",
                     [tuple(row) for row in rows],
                 )
+                if table == "announcement_apns_tokens":
+                    _backfill_apns_digests(app_conn)
                 migrated_any = True
 
         app_conn.commit()
@@ -1008,6 +1010,17 @@ def _migrate_account_devices_add_device_name(connection: sqlite3.Connection) -> 
         connection.execute("ALTER TABLE account_devices ADD COLUMN device_name TEXT")
 
 
+def _backfill_apns_digests(connection: sqlite3.Connection) -> None:
+    """Cover both existing app.db and the one-time import from the old main DB."""
+    missing = connection.execute(
+        "SELECT DISTINCT token FROM announcement_apns_tokens WHERE token_digest IS NULL"
+    ).fetchall()
+    connection.executemany(
+        "UPDATE announcement_apns_tokens SET token_digest=? WHERE token=?",
+        ((hashlib.sha256(r["token"].lower().encode()).hexdigest(), r["token"]) for r in missing),
+    )
+
+
 def _migrate_push_registrations(connection: sqlite3.Connection) -> None:
     """Upgrade the old two-platform CHECK without losing existing subscriptions.
 
@@ -1016,15 +1029,10 @@ def _migrate_push_registrations(connection: sqlite3.Connection) -> None:
     """
     # New installations only upload SHA-256(lowercase hex APNs token), so
     # existing TestFlight subscriptions need a one-time, indexed lookup key.
-    if "token_digest" not in {r["name"] for r in connection.execute("PRAGMA table_info(announcement_apns_tokens)")}:
+    columns = {r["name"] for r in connection.execute("PRAGMA table_info(announcement_apns_tokens)")}
+    if "token_digest" not in columns:
         connection.execute("ALTER TABLE announcement_apns_tokens ADD COLUMN token_digest TEXT")
-    missing = connection.execute(
-        "SELECT token FROM announcement_apns_tokens WHERE token_digest IS NULL"
-    ).fetchall()
-    connection.executemany(
-        "UPDATE announcement_apns_tokens SET token_digest=? WHERE token=?",
-        ((hashlib.sha256(r["token"].lower().encode()).hexdigest(), r["token"]) for r in missing),
-    )
+    _backfill_apns_digests(connection)
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_legacy_apns_digest ON announcement_apns_tokens(token_digest, environment)"
     )

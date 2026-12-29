@@ -134,6 +134,8 @@ def send_to_devices(
     if not entries:
         return PushResult(sent=0, failed=0, skipped_reason="no_push_device")
     deadline = expires_at or int(time.time()) + ttl_seconds
+    if deadline <= time.time():
+        return PushResult(sent=0, failed=0, skipped_reason="expired")
 
     def build(entry: dict, ttl: int) -> dict | None:
         if not _active(settings, entry, account_id, kind, data):

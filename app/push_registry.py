@@ -159,7 +159,7 @@ def register_announcement_push_token(
 def unregister_installation(
     db_path: str | Path, key: str, *, account_only: bool = False, expected_fid: str | None = None
 ) -> None:
-    """Works after permission loss even if getToken() is no longer available."""
+    """Works after permission loss even when the SDK cannot return an identifier."""
     with get_connection(db_path) as db, db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
@@ -177,16 +177,19 @@ def invalidate(db_path: str | Path, entry: dict) -> bool:
     """Only UNREGISTERED; guard both copies against concurrent re-registration."""
     with get_connection(db_path) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        removed = False
+        # Do not split ownership from a freshly rebound account. Either
+        # revision changing (including a new binding since the snapshot)
+        # supersedes the invalidation for the whole installation.
+        found = False
         for table, key in (
             ("account_device_push", "account_revision"),
             ("announcement_push_tokens", "announcement_revision"),
         ):
-            if entry.get(key) is not None:
-                removed |= (
-                    db.execute(
-                        f"DELETE FROM {table} WHERE token=? AND revision=?", (entry["token"], entry[key])
-                    ).rowcount
-                    > 0
-                )
-        return removed
+            row = db.execute(f"SELECT revision FROM {table} WHERE token=?", (entry["token"],)).fetchone()
+            if row is not None:
+                if row["revision"] != entry.get(key):
+                    return False
+                found = True
+        if found:
+            _forget(db, entry["token"])
+        return found

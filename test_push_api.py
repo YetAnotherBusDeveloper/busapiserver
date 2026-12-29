@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app import apns
+from app.announcement_push import send_announcement_push
 from app.api.push import (
     ApnsTokenRegisterRequest,
     PushTokenRegisterRequest,
@@ -26,7 +27,6 @@ from app.api.push import (
 )
 from app.config import Settings
 from app.db import get_connection, init_app_db, init_db
-from app.announcement_push import send_announcement_push
 from app.main import app
 
 
@@ -292,7 +292,7 @@ class PushApiTests(unittest.TestCase):
                 httpx.HTTPTransport, "handle_request", return_value=httpx.Response(200)
             ) as apns_post,
             patch("app.fcm.access_token", return_value="mock") as auth,
-            patch("app.fcm.requests.post") as fcm_post,
+            patch("app.fcm.requests.Session.post") as fcm_post,
         ):
             fcm_post.return_value.status_code = 200
             android = {"id": "a", "targets": {"platforms": ["android"]}}

@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from app.push_registry import invalidate
 
 _FCM_SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
 _lock = threading.Lock()
+_http = threading.local()
 _cached: tuple[Settings, str, float] | None = None
 _CODES = {
     "UNREGISTERED",
@@ -47,7 +49,13 @@ def _refresh(settings: Settings) -> tuple[str, float] | None:
     from google.oauth2 import service_account
 
     credentials = service_account.Credentials.from_service_account_info(info, scopes=[_FCM_SCOPE])
-    credentials.refresh(Request())
+    transport = Request()
+
+    def bounded_request(*args, **kwargs):
+        kwargs["timeout"] = 10
+        return transport(*args, **kwargs)
+
+    credentials.refresh(bounded_request)
     if not credentials.token or not credentials.expiry:
         return None
     expiry = credentials.expiry.replace(tzinfo=timezone.utc).timestamp()
@@ -109,7 +117,9 @@ def _retry_after(response: requests.Response) -> float:
 def send_one(settings: Settings, bearer: str, message: dict) -> tuple[str | None, float | None]:
     """Return (safe error code, retry delay). An accepted message isn't a device ACK."""
     try:
-        response = requests.post(
+        # One session per worker, never shared concurrently. Reuse TLS
+        # connections for broadcasts without putting tokens in URLs.
+        response = getattr(_http, "session", requests).post(
             f"https://fcm.googleapis.com/v1/projects/{settings.fcm_project_id}/messages:send",
             headers={"Authorization": f"Bearer {bearer}"},
             json={"message": message},
@@ -124,6 +134,9 @@ def send_one(settings: Settings, bearer: str, message: dict) -> tuple[str | None
     if 200 <= response.status_code < 300:
         return None, None
     code = error_code(response)
+    if code == "UNREGISTERED" and response.status_code != 404:
+        # Inconsistent upstream or proxy error: never destroy a registration.
+        code = f"HTTP_{response.status_code}"
     if response.status_code == 401 and code in {"UNAUTHENTICATED", "HTTP_401"}:
         return "UNAUTHENTICATED", None
     if response.status_code in {429, 500, 502, 503, 504}:
@@ -154,6 +167,7 @@ def deliver(
         return {**result, "failed": len(entries), "reason": "FCM authorization unavailable."}
 
     def attempt(entry: dict) -> tuple[str | None, bool]:
+        nonlocal initial
         try:
             bearer = initial
             for index in range(2):
@@ -172,6 +186,7 @@ def deliver(
                     bearer = authorize(settings, rejected=bearer)
                     if not bearer:
                         return code, False
+                    initial = bearer
                 elif delay is not None and delay <= 60 and time.time() + delay < expires_at:
                     time.sleep(delay + random.uniform(0, 1))
                 else:
@@ -183,14 +198,25 @@ def deliver(
 
     result["skipped"] = False
     errors = []
-    with ThreadPoolExecutor(max_workers=min(8, len(entries)), thread_name_prefix="fcm") as pool:
-        for start in range(0, len(entries), 128):
-            batch = entries[start : start + 128]
-            for entry, (code, invalid) in zip(batch, pool.map(attempt, batch)):
-                result["failed" if code else "sent"] += 1
-                result["invalidated"] += int(invalid)
-                if code and len(errors) < 10:
-                    errors.append({"platform": entry["platform"], "code": code})
+    with ExitStack() as resources:
+        start_lock = threading.Lock()
+
+        def start_worker() -> None:
+            with start_lock:
+                _http.session = resources.enter_context(requests.Session())
+
+        pool = ThreadPoolExecutor(
+            max_workers=min(8, len(entries)), thread_name_prefix="fcm", initializer=start_worker
+        )
+        # Close worker sessions only after the executor has joined every task.
+        with pool:
+            for start in range(0, len(entries), 128):
+                batch = entries[start : start + 128]
+                for entry, (code, invalid) in zip(batch, pool.map(attempt, batch)):
+                    result["failed" if code else "sent"] += 1
+                    result["invalidated"] += int(invalid)
+                    if code and len(errors) < 10:
+                        errors.append({"platform": entry["platform"], "code": code})
     if errors:
         result["errors"] = errors
     return result
