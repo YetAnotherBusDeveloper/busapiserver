@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+  <h1>全台公車路線查詢</h1>
+  <ul class="directory">
+    {% for name, url, count in cities %}
+      <li><a href="{{ url }}"><strong>{{ name }}</strong><span>{{ count }} 條路線</span></a></li>
+    {% endfor %}
+  </ul>
+{% endblock %}

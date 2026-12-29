@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#19191e">
+  <title>{{ title }}</title>
+  <meta name="description" content="{{ description }}">
+  <link rel="canonical" href="{{ canonical }}">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_TW">
+  <meta property="og:site_name" content="YaBus">
+  <meta property="og:title" content="{{ title }}">
+  <meta property="og:description" content="{{ description }}">
+  <meta property="og:url" content="{{ canonical }}">
+  <meta property="og:image" content="{{ origin }}/landing-assets/share.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" type="image/png" href="/landing-assets/favicon.png">
+  <link rel="stylesheet" href="/landing.css">
+  <link rel="stylesheet" href="/landing-assets/bus.css">
+  <script type="application/ld+json">{{ structured | tojson }}</script>
+  <script defer src="/landing-assets/bus.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至主要內容</a>
+  <header class="site-header">
+    <div class="nav-wrap section-shell">
+      <a class="brand" href="/" aria-label="YaBus 首頁">
+        <img src="/landing-assets/YABus-black.svg" alt="YaBus" width="124" height="28">
+      </a>
+      {% block action %}<a class="nav-cta" href="{{ app_url }}/search">搜尋路線與站牌 ↗</a>{% endblock %}
+    </div>
+  </header>
+  <main class="section-shell" id="main">
+    <nav aria-label="導覽路徑" class="trail">
+      {% for name, path in crumbs %}
+        {% if loop.last %}<span aria-current="page">{{ name }}</span>
+        {% else %}<a href="{{ path }}">{{ name }}</a><span aria-hidden="true">/</span>{% endif %}
+      {% endfor %}
+    </nav>
+    {% block content %}{% endblock %}
+  </main>
+  <footer class="section-shell">
+    <a href="/bus">全台公車路線</a>
+    <a href="/about">關於 YaBus</a>
+    <a href="/privacy-policy">隱私權政策</a>
+    <a href="/terms-of-service">服務條款</a>
+    <span>路線資料來自 <a href="https://tdx.transportdata.tw/">交通部 TDX</a></span>
+  </footer>
+</body>
+</html>

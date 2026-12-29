@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+  <div class="headline">
+    <h1>{{ name }}</h1>
+    <input type="search" id="filter" placeholder="輸入路線名稱或起訖站" aria-label="篩選路線名稱或起訖站" hidden>
+  </div>
+  <p class="summary" id="count" role="status">共 {{ routes | length }} 條路線</p>
+  <ul class="directory routes">
+    {% for route in routes %}
+      <li><a href="{{ route.url }}">
+        <strong>{{ route.name }}</strong>
+        <span>{{ route.origin }} → {{ route.destination }}</span>
+      </a></li>
+    {% endfor %}
+  </ul>
+{% endblock %}

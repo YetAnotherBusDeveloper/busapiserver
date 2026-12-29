@@ -134,6 +134,10 @@ ROUTE_RULES: tuple[RouteRule, ...] = (
     # --- public transit data, downloads and pages ---------------------------
     RouteRule("/", PUB),
     RouteRule("/about", PUB),
+    RouteRule("/bus/**", PUB),
+    RouteRule("/robots.txt", PUB),
+    RouteRule("/sitemap.xml", PUB),
+    RouteRule("/sitemap-{page}.xml", PUB),
     RouteRule("/landing.css", PUB),
     RouteRule("/brand/**", PUB),
     RouteRule("/landing-assets/**", PUB),
