@@ -11,16 +11,21 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from app.account_sync_service import get_sync_document, to_iso8601
+from app.api.push import FcmTarget
 from app.integrations import devices as devices_service
 from app.integrations import events as events_service
 from app.integrations import links as links_service
 from app.integrations import reminders as reminders_service
 from app.integrations import trips as trips_service
-from app.integrations.actors import require_actor, require_device, require_service_client
+from app.integrations.actors import (
+    require_actor,
+    require_device,
+    require_service_client,
+)
 from app.integrations.common import IntegrationError
 from app.integrations.links import (
     SCOPE_DEVICES_READ,
@@ -231,9 +236,8 @@ def account_favorites(request: Request, response: Response) -> dict[str, Any]:
 # --- devices ------------------------------------------------------------------------
 
 
-class PushRegistrationBody(_Strict):
-    token: str = Field(min_length=1, max_length=4096)
-    platform: Literal["android", "web"]
+class PushRegistrationBody(FcmTarget):
+    platform: Literal["android", "web", "ios"]
     capabilities: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -273,7 +277,10 @@ def register_current_device_push(request: Request, body: PushRegistrationBody) -
         request.app.state.settings,
         account_id=actor.account_id,
         device_id=actor.device_id,
-        token=body.token,
+        token_id=actor.device_token_id,
+        installation_key=body.installation_key,
+        token=body.target,
+        target_kind=body.target_kind,
         platform=body.platform,
         capabilities=devices_service.normalize_capabilities(body.capabilities),
     )
@@ -283,7 +290,8 @@ def register_current_device_push(request: Request, body: PushRegistrationBody) -
 def unregister_current_device_push(request: Request) -> dict[str, Any]:
     actor = require_device(request)
     removed = devices_service.unregister_device_push(
-        request.app.state.settings, account_id=actor.account_id, device_id=actor.device_id
+        request.app.state.settings, account_id=actor.account_id, device_id=actor.device_id,
+        token_id=actor.device_token_id,
     )
     return {"ok": True, "removed": removed}
 
@@ -313,7 +321,9 @@ def _device_id(value: str) -> int:
 
 
 @account_router.post("/api/v1/account/trip-requests")
-def create_trip_request(request: Request, response: Response, body: TripRequestBody) -> dict[str, Any]:
+def create_trip_request(
+    request: Request, response: Response, body: TripRequestBody, background_tasks: BackgroundTasks
+) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_TRIPS_WRITE)
     _no_store(response)
     result = trips_service.create_trip_request(
@@ -325,6 +335,7 @@ def create_trip_request(request: Request, response: Response, body: TripRequestB
         board_stopid=body.board_stopid,
         dest_stopid=body.dest_stopid,
         ttl_seconds=body.ttl_seconds,
+        enqueue=background_tasks.add_task,
     )
     response.status_code = 200 if result.get("duplicate") else 201
     return result

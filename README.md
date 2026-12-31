@@ -57,7 +57,7 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 
 ### 推播與公告
 
-- 透過 APNs（iOS）與 Firebase Cloud Messaging（Android／Web）推播公告通知
+- 透過 Firebase Cloud Messaging（Android／iOS／Web）推播公告與帳號通知；舊 TestFlight 只保留 APNs 公告相容層
 - 公告可依平台與版本鎖定目標受眾
 - 使用者意見回饋收集，並可選擇性轉發至 Discord Webhook
 
@@ -447,17 +447,19 @@ FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣�
 
 `GOOGLE_OAUTH_CLIENT_ID` 也會被接受為原生 Google ID token 的合法 audience，方便 App 以 Web Client ID 作為 `serverClientId` 使用。
 
-### 公告推播（APNs／FCM）
+### 跨平台推播（FCM HTTP v1）
 
-iOS 由伺服器直接連線至 APNs。若 Apple Developer 的同一把金鑰已開啟 Sign in with Apple 與 APNs，沿用 `APPLE_TEAM_ID`、`APPLE_SIGN_IN_KEY_ID` 和 `APPLE_SIGN_IN_PRIVATE_KEY` 或 `APPLE_SIGN_IN_PRIVATE_KEY_PATH` 即可。兩種服務各自簽發不同的 JWT。不要把 .p8 放入 App，也不需要上傳給 Firebase。
+先部署後端，再開放新版 App。三平台共用同一個 Firebase 專案、OAuth 快取與 HTTP v1 sender。新客戶端用 Firebase Installation ID（FID）；舊 Android／Web registration token 仍獨立支援。iOS 經 FCM 轉送 APNs；**必須先在 Firebase Console 設定 iOS App 與 APNs 金鑰**。Apple 登入及 `/api/v1/auth/apple-notifications` 與此無關。
 
-在 Apple Developer 確認 App ID 已開啟 Push Notifications、更新簽署描述檔，並確認金鑰授權涵蓋要使用的環境與 Bundle ID。部署時更新 `requirements.txt` 相依套件後重啟服務。`GET /api/v1/push/public-config` 的 `apns_enabled` 只表示伺服器設定齊全，不代表 Apple 已接受金鑰。
+建立公告時選擇推播，與公告同一筆交易排入 `app.db`，回應 `push_notification.state=queued`。只有 primary 會派送。管理頁重新整理或以管理者讀 `/api/v1/announcements/all` 可看結果；`sent` 是供應商接受，不是手機已收到。舊 APNs 僅支援公告，不接收 Discord 操作。
 
-App 允許通知後會上傳 APNs 裝置 token 與環境。建立公告時開啟推播，目標填 `ios` 或留空（所有平台）。Android／Web 仍走 FCM；兩者可獨立設定。`/api/v1/auth/apple-notifications` 是 Apple 帳號事件回呼，與裝置推播無關。
+完整 API、環境設定範例、部署順序、回退與退場條件見 [PUSH.md](PUSH.md)。`public-config` 的旗標只表示設定狀態，不是外部送達測試。
 
 | 變數 | 說明 | 預設值 |
 | --- | --- | --- |
 | `APNS_TOPIC` | iOS 主程式 Bundle ID；設為空字串可停用 APNs，不影響登入 | `tw.avianjay.taiwanbus.flutter` |
+| `FCM_IOS_ENROLLMENT_ENABLED` | Firebase／Apple 設定完成才開放新 iOS 安裝遷移；已遷移的裝置仍能更新 | `false` |
+| `LEGACY_APNS_ENABLED` | 舊 TestFlight 匿名 APNs 公告相容層 | `true` |
 | `FCM_PROJECT_ID` | Firebase 專案 ID | `yabus-111c1` |
 | `FCM_SERVICE_ACCOUNT_JSON` | FCM 服務帳戶 JSON 內容（伺服器端發送推播用） | — |
 | `FCM_SERVICE_ACCOUNT_JSON_PATH` | FCM 服務帳戶 JSON 檔案路徑（與上者擇一） | — |
@@ -728,7 +730,8 @@ FastAPI 在每個節點用 Jinja2 渲染本機靜態資料。頁面包含至少�
 | --- | --- | --- |
 | GET | `/api/v1/push/public-config` | 取得 `apns_enabled`、`fcm_enabled` 與公開的 FCM Web 設定 |
 | POST | `/api/v1/push/apns-token` | 註冊 iOS 裝置：`token`（十六進位）、`environment`（`sandbox` 或 `production`） |
-| POST | `/api/v1/push/fcm-token` | 註冊 Android／Web 的 FCM token |
+| POST | `/api/v1/push/fcm-token` | 三平台 FCM 安裝註冊／更新偏好：`fid` 與相容的 `token` 二擇一 |
+| DELETE | `/api/v1/push/fcm-token` | 以安裝金鑰撤回這台裝置的推播註冊，或只解除帳號綁定 |
 
 </details>
 

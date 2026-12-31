@@ -24,17 +24,18 @@ Only ids travel: nothing here stores or relays the device's location.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from typing import Any
 
 from app.config import Settings
 from app.db import get_connection
 
+from . import push as push_service
 from .actors import AccountActor
 from .common import IntegrationError, dumps, loads_object, new_public_id, now_seconds
 from .devices import get_device_target
 from .events import enqueue_event, notify_new_events
-from .links import DISCORD_CLIENT_ID
-from .push import send_to_devices
+from .links import DISCORD_CLIENT_ID, SCOPE_TRIPS_WRITE, authorized_link
 from .transit import app_route_path, describe_stops
 
 OPEN_STATUSES = ("pending", "delivered", "opened")
@@ -55,7 +56,7 @@ _EVENT_TTL_SECONDS = 3600
 def _payload(row: sqlite3.Row, *, device_name: str | None = None) -> dict[str, Any]:
     details = loads_object(row["details_json"])
     status = row["status"]
-    if status in OPEN_STATUSES and int(row["expires_at"]) < now_seconds():
+    if status in OPEN_STATUSES and int(row["expires_at"]) <= now_seconds():
         status = "expired"
     return {
         "request_id": row["id"],
@@ -109,8 +110,11 @@ def create_trip_request(
     board_stopid: str,
     dest_stopid: str,
     ttl_seconds: int | None = None,
+    enqueue: Callable | None = None,
 ) -> dict[str, Any]:
     target = get_device_target(settings, account_id=actor.account_id, device_id=device_id)
+    if not target["can_start_trip"]:
+        raise IntegrationError(409, "device_unavailable", "Trip confirmation is not enabled on this device.")
     described = describe_stops(
         settings, routeid=routeid, pathid=pathid, stopids=[board_stopid, dest_stopid]
     )
@@ -141,13 +145,26 @@ def create_trip_request(
         try:
             connection.execute("BEGIN IMMEDIATE")
             now = now_seconds()
+            if actor.kind == "service" and not authorized_link(
+                connection, link_id=source_link_id, client_id=DISCORD_CLIENT_ID,
+                account_id=actor.account_id, scope=SCOPE_TRIPS_WRITE,
+            ):
+                raise IntegrationError(403, "not_linked", "The link is no longer active.")
+            login = connection.execute(
+                """SELECT t.id FROM account_device_tokens t JOIN account_devices d
+                   ON d.id=t.device_id AND d.account_id=t.account_id
+                   WHERE t.device_id=? AND t.account_id=? AND t.revoked_at IS NULL""",
+                (device_id, actor.account_id),
+            ).fetchone()
+            if not login:
+                raise IntegrationError(404, "device_not_found", "Device is no longer signed in.")
             duplicate = connection.execute(
                 f"""
                 SELECT * FROM trip_requests
                 WHERE account_id = ? AND target_device_id = ? AND routeid = ? AND pathid = ?
                   AND board_stopid = ? AND dest_stopid = ?
                   AND status IN ({','.join('?' for _ in OPEN_STATUSES)})
-                  AND expires_at >= ?
+                  AND expires_at > ? AND target_token_id=?
                 ORDER BY created_at DESC LIMIT 1
                 """,
                 (
@@ -159,6 +176,7 @@ def create_trip_request(
                     dest["stopid"],
                     *OPEN_STATUSES,
                     now,
+                    login["id"],
                 ),
             ).fetchone()
             if duplicate is not None:
@@ -177,7 +195,7 @@ def create_trip_request(
             ).fetchall()
             for old in previous:
                 # The expiry sweep may not have run since the TTL elapsed.
-                status = "expired" if int(old["expires_at"]) < now else "superseded"
+                status = "expired" if int(old["expires_at"]) <= now else "superseded"
                 connection.execute(
                     "UPDATE trip_requests SET status = ?, updated_at = ? WHERE id = ?",
                     (status, now, old["id"]),
@@ -189,8 +207,8 @@ def create_trip_request(
                 INSERT INTO trip_requests
                     (id, account_id, target_device_id, routeid, pathid, board_stopid, dest_stopid,
                      details_json, status, source_client, source_link_id,
-                     created_at, updated_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+                     created_at, updated_at, expires_at, target_token_id, push_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request_id,
@@ -206,6 +224,8 @@ def create_trip_request(
                     now,
                     now,
                     now + ttl,
+                    login["id"],
+                    "queued" if target["push_platform"] else "skipped:no_push_device",
                 ),
             )
             connection.commit()
@@ -215,34 +235,54 @@ def create_trip_request(
     if previous:
         notify_new_events()
 
-    route_label = described["route_name"]
-    push = send_to_devices(
+    if target["push_platform"]:
+        if enqueue and push_service.SENDER is None:
+            enqueue(_push_trip, settings, request_id)
+        else:
+            _push_trip(settings, request_id)
+    result = get_trip_request(settings, account_id=actor.account_id, request_id=request_id)
+    result["duplicate"] = False
+    return result
+
+
+def _push_trip(settings: Settings, request_id: str) -> None:
+    # A best-effort alert after the HTTP response. The durable request remains
+    # available through pending even on worker interruption.
+    with get_connection(settings.app_db_path) as connection, connection:
+        if not connection.execute(
+            "UPDATE trip_requests SET push_status='sending' WHERE id=? AND push_status='queued'",
+            (request_id,),
+        ).rowcount:
+            return
+        row = connection.execute("SELECT * FROM trip_requests WHERE id=?", (request_id,)).fetchone()
+    details = loads_object(row["details_json"])
+    device_id = row["target_device_id"]
+    push = push_service.send_to_devices(
         settings,
-        account_id=actor.account_id,
+        account_id=row["account_id"],
         device_ids=[device_id],
         kind="trip_request",
-        title=f"開始追蹤 {route_label}？",
-        body=f"{board['name']} → {dest['name']}　點一下開始乘車追蹤",
+        title=f"開始追蹤 {details['route_name']}？",
+        body=f"{details['board_stop_name']} → {details['dest_stop_name']}　點一下檢視乘車要求",
+        english=(f"Track {details['route_name']}?",
+                 f"{details['board_stop_name']} → {details['dest_stop_name']} · Tap to review"),
         link_path=app_route_path(
-            described["routeid"],
-            pathid=pathid,
-            stopid=board["stopid"],
-            dest_stopid=dest["stopid"],
+            row["routeid"],
+            pathid=row["pathid"],
+            stopid=row["board_stopid"],
+            dest_stopid=row["dest_stopid"],
             extra={"tripRequest": request_id},
         ),
         data={"request_id": request_id},
         collapse_key=f"trip-request-{device_id}",
-        ttl_seconds=ttl,
+        ttl_seconds=row["expires_at"] - now_seconds(),
+        expires_at=row["expires_at"],
     )
     with get_connection(settings.app_db_path) as connection:
         connection.execute(
             "UPDATE trip_requests SET push_status = ? WHERE id = ?", (push.status, request_id)
         )
         connection.commit()
-        row = connection.execute("SELECT * FROM trip_requests WHERE id = ?", (request_id,)).fetchone()
-    result = _payload(row)
-    result["duplicate"] = False
-    return result
 
 
 def get_trip_request(settings: Settings, *, account_id: int, request_id: str) -> dict[str, Any]:
@@ -274,11 +314,15 @@ def pending_for_device(settings: Settings, *, account_id: int, device_id: int) -
                 f"""
                 SELECT * FROM trip_requests
                 WHERE account_id = ? AND target_device_id = ?
-                  AND status IN ({','.join('?' for _ in OPEN_STATUSES)}) AND expires_at >= ?
+                  AND status IN ({','.join('?' for _ in OPEN_STATUSES)}) AND expires_at > ?
+                  AND target_token_id IN (
+                      SELECT id FROM account_device_tokens WHERE device_id=? AND account_id=? AND revoked_at IS NULL
+                  )
                 ORDER BY created_at DESC
                 """,
-                (account_id, device_id, *OPEN_STATUSES, now),
+                (account_id, device_id, *OPEN_STATUSES, now, device_id, account_id),
             ).fetchall()
+            rows = [row for row in rows if _still_authorized(connection, row)]
             delivered_any = False
             for row in rows:
                 if row["status"] == "pending":
@@ -300,6 +344,13 @@ def pending_for_device(settings: Settings, *, account_id: int, device_id: int) -
     return [_payload(row) for row in rows]
 
 
+def _still_authorized(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    return row["source_client"] != DISCORD_CLIENT_ID or bool(authorized_link(
+        connection, link_id=row["source_link_id"], client_id=DISCORD_CLIENT_ID,
+        account_id=row["account_id"], scope=SCOPE_TRIPS_WRITE,
+    ))
+
+
 def _transition(
     settings: Settings,
     *,
@@ -308,6 +359,7 @@ def _transition(
     new_status: str,
     reason: str | None,
     device_id: int | None,
+    token_id: int | None = None,
 ) -> dict[str, Any]:
     now = now_seconds()
     notify = False
@@ -317,10 +369,14 @@ def _transition(
             row = connection.execute(
                 "SELECT * FROM trip_requests WHERE id = ? AND account_id = ?", (request_id, account_id)
             ).fetchone()
-            if row is None or (device_id is not None and int(row["target_device_id"]) != device_id):
+            if row is None or (device_id is not None and (
+                int(row["target_device_id"]) != device_id or row["target_token_id"] != token_id
+            )):
                 raise IntegrationError(404, "trip_request_not_found", "Trip request not found.")
             current = row["status"]
-            if current in OPEN_STATUSES and int(row["expires_at"]) < now:
+            if current in OPEN_STATUSES and not _still_authorized(connection, row):
+                current = "cancelled"
+            if current in OPEN_STATUSES and int(row["expires_at"]) <= now:
                 current = "expired"
             if current in TERMINAL_STATUSES:
                 if current == new_status:
@@ -378,6 +434,7 @@ def report_device_status(
         new_status=normalized,
         reason=cleaned_reason,
         device_id=actor.device_id,
+        token_id=actor.device_token_id,
     )
 
 
@@ -401,7 +458,7 @@ def expire_trip_requests(settings: Settings) -> int:
             rows = connection.execute(
                 f"""
                 SELECT * FROM trip_requests
-                WHERE status IN ({','.join('?' for _ in OPEN_STATUSES)}) AND expires_at < ?
+                WHERE status IN ({','.join('?' for _ in OPEN_STATUSES)}) AND expires_at <= ?
                 """,
                 (*OPEN_STATUSES, now),
             ).fetchall()

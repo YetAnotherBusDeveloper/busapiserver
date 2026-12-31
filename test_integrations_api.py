@@ -36,14 +36,24 @@ from app.config import Settings
 from app.db import get_connection, init_app_db, init_db
 from app.integrations import push as push_module
 from app.integrations.common import install_error_handler
-from app.integrations.devices import FOREGROUND_TRIP_TTL_SECONDS, register_device_push
+from app.integrations.devices import FOREGROUND_TRIP_TTL_SECONDS
 from app.integrations.engine import IntegrationEngine
-from app.integrations.events import LEASE_SECONDS, MAX_ATTEMPTS, ack_events, lease_events
+from app.integrations.events import (
+    LEASE_SECONDS,
+    MAX_ATTEMPTS,
+    ack_events,
+    lease_events,
+)
 from app.integrations.reminders import TAIPEI, estimate_for_stop, evaluate_reminders
 from app.integrations.service_auth import hash_service_token
 from app.integrations.transit import app_route_key, app_route_path, app_stop_id
 from app.integrations.trips import expire_trip_requests
-from app.rate_limit import RATE_LIMIT_REQUESTS, check_rate_limit, request_rate_limit_key, reset_rate_limit_state
+from app.rate_limit import (
+    RATE_LIMIT_REQUESTS,
+    check_rate_limit,
+    request_rate_limit_key,
+    reset_rate_limit_state,
+)
 from app.sync_realtime import RealtimeService
 from app.tdx_client import TDXJSONResponse
 from test_account_sync_api import _settings
@@ -89,22 +99,22 @@ class IntegrationApiTestBase(unittest.TestCase):
         self.client = TestClient(self.app, base_url=self.settings.auth_public_base_url)
 
         self.sent_messages: list[dict] = []
-        self._original_sender = push_module.SENDER
-        self._original_token = push_module.ACCESS_TOKEN_PROVIDER
-        push_module.ACCESS_TOKEN_PROVIDER = lambda settings: ("fcm-access", None)
+        self._original_sender = push_module.fcm.send_one
+        self._original_token = push_module.fcm.access_token
+        push_module.fcm.access_token = lambda settings: "fcm-access"
 
         def fake_sender(settings, access_token, message):
             self.sent_messages.append(message)
-            return True, "", ""
+            return None, None
 
-        push_module.SENDER = fake_sender
+        push_module.fcm.send_one = fake_sender
 
         self.alice = self._login("discord", ALICE_DISCORD, "alice-phone")
         self.bob = self._login("google", "bob-google", "bob-phone")
 
     def tearDown(self) -> None:
-        push_module.SENDER = self._original_sender
-        push_module.ACCESS_TOKEN_PROVIDER = self._original_token
+        push_module.fcm.send_one = self._original_sender
+        push_module.fcm.access_token = self._original_token
         self.client.close()
         self.directory.cleanup()
 
@@ -523,7 +533,9 @@ class TripRequestTests(IntegrationApiTestBase):
         self.assertEqual(response.status_code, 201, response.text)
         created = response.json()
         self.assertEqual(created["status"], "pending")
-        self.assertEqual(created["push_status"], "sent")
+        self.assertEqual(created["push_status"], "queued")
+        after = self.push_result(created)
+        self.assertEqual((after["push_status"], after["status"]), ("sent", "pending"))
         message = self.sent_messages[-1]
         self.assertEqual(message["token"], "fcm-alice")
         self.assertEqual(message["data"]["type"], "trip_request")
@@ -619,9 +631,9 @@ class TripRequestTests(IntegrationApiTestBase):
     def test_replacement_before_sweep_preserves_expiry_and_emits_it_once(self) -> None:
         first = self.create(ttl_seconds=60).json()
         path = f"/api/v1/account/trip-requests/{first['request_id']}"
+        with patch("app.integrations.trips.now_seconds", return_value=first["expires_at"] - 1):
+            self.assertTrue(self.create().json()["duplicate"])
         with patch("app.integrations.trips.now_seconds", return_value=first["expires_at"]):
-            self.assertTrue(self.create().json()["duplicate"])  # still open at the boundary
-        with patch("app.integrations.trips.now_seconds", return_value=first["expires_at"] + 1):
             self.assertEqual(self.client.get(path, headers=self.bot(ALICE_DISCORD)).json()["status"], "expired")
             replacement = self.create()
             self.assertEqual(replacement.status_code, 201)
@@ -643,9 +655,17 @@ class TripRequestTests(IntegrationApiTestBase):
 
     def test_device_without_push_gets_pull_only_request(self) -> None:
         self.client.delete("/api/v1/account/devices/current/push", headers=self.device(self.alice))
+        self.assertEqual(self.create().json()["code"], "device_unavailable")
+        self.client.put("/api/v1/account/devices/current/foreground-trip", headers=self.device(self.alice),
+                        json={"platform": "ios", "enabled": True})
         created = self.create().json()
         self.assertEqual(created["push_status"], "skipped:no_push_device")
         self.assertEqual(self.sent_messages, [])
+
+    def push_result(self, created):
+        return self.client.get(
+            f"/api/v1/account/trip-requests/{created['request_id']}", headers=self.bot(ALICE_DISCORD)
+        ).json()
 
     def test_invalid_push_removes_only_the_registration_that_failed(self) -> None:
         attempted = []
@@ -653,28 +673,29 @@ class TripRequestTests(IntegrationApiTestBase):
         def rotate_during_send(settings, access_token, message):
             attempted.append(message["token"])
             if len(attempted) == 1:
-                register_device_push(
-                    settings, account_id=self.alice.account_id, device_id=self.alice.device_id,
-                    token="fcm-replacement", platform="android", capabilities={"notifications": True},
-                )
-                return False, "UNREGISTERED", ""
-            return False, "NOT_FOUND", ""
+                self.client.put("/api/v1/account/devices/current/push", headers=self.device(self.alice),
+                                json={"token": "fcm-replacement", "platform": "android",
+                                      "capabilities": {"notifications": True, "trip_tracking": "confirm"}})
+                return "UNREGISTERED", None
+            return ("NOT_FOUND" if len(attempted) == 2 else "UNREGISTERED"), None
 
-        push_module.SENDER = rotate_during_send
-        self.assertEqual(self.create().json()["push_status"], "failed")
-        self.assertEqual(self.create(dest_stopid="1004").json()["push_status"], "failed")
+        push_module.fcm.send_one = rotate_during_send
+        self.assertEqual(self.push_result(self.create().json())["push_status"], "failed")
+        self.assertEqual(self.push_result(self.create(dest_stopid="1004").json())["push_status"], "failed")
         self.assertEqual(attempted, ["fcm-alice", "fcm-replacement"])
-        self.assertEqual(self.create(dest_stopid="1002").json()["push_status"], "skipped:no_push_device")
+        self.assertEqual(self.push_result(self.create(dest_stopid="1002").json())["push_status"], "failed")
+        self.assertEqual(attempted[-1], "fcm-replacement")
+        self.assertEqual(self.create().json()["code"], "device_unavailable")
 
     def test_non_object_fcm_error_does_not_abort_a_pending_trip_or_clear_its_token(self) -> None:
         response = Mock(ok=False, status_code=503)
         response.json.return_value = ["temporarily unavailable"]
-        push_module.SENDER = push_module._http_send
-        with patch.object(push_module.requests, "post", return_value=response):
+        push_module.fcm.send_one = self._original_sender
+        with patch.object(push_module.fcm.requests.Session, "post", return_value=response), patch("app.fcm.time.sleep"):
             result = self.create()
         self.assertEqual(result.status_code, 201)
-        self.assertEqual(result.json()["push_status"], "failed")
-        self.assertEqual(push_module.fcm._extract_fcm_error(response), ("", "HTTP 503"))
+        self.assertEqual(self.push_result(result.json())["push_status"], "failed")
+        self.assertEqual(push_module.fcm.error_code(response), "HTTP_503")
         self.assertEqual(len(push_module.device_push_entries(self.settings, account_id=self.alice.account_id)), 1)
 
 
@@ -1033,16 +1054,14 @@ class ReminderTests(IntegrationApiTestBase):
 
     def test_sender_exception_does_not_skip_another_device_on_the_same_account(self) -> None:
         tablet = self._login("discord", ALICE_DISCORD, "alice-tablet")
-        register_device_push(
-            self.settings, account_id=tablet.account_id, device_id=tablet.device_id,
-            token="fcm-tablet", platform="android", capabilities={"notifications": True},
-        )
-        push_module.SENDER = Mock(side_effect=[RuntimeError("transport failed"), (True, "", "")])
+        self.client.put("/api/v1/account/devices/current/push", headers=self.device(tablet),
+                        json={"token": "fcm-tablet", "platform": "android", "capabilities": {"notifications": True}})
+        push_module.fcm.send_one = Mock(side_effect=[RuntimeError("transport failed"), (None, None)])
         self.create(channels=["app"])
         now = self.at("2026-12-07T08:00:00")
         result = evaluate_reminders(self.settings, lambda _: self.snapshot(now, 120), now=now)
         self.assertEqual(result.fired, 1)
-        self.assertEqual(push_module.SENDER.call_count, 2)
+        self.assertEqual(push_module.fcm.send_one.call_count, 2)
         [reminder] = self.client.get("/api/v1/account/reminders", headers=self.bot(ALICE_DISCORD)).json()["reminders"]
         self.assertIsNone(reminder["last_delivery_error"])
 
@@ -1318,8 +1337,9 @@ class RevocationTests(IntegrationApiTestBase):
         self.assertEqual(self.lease(), [])
         self.assertEqual(self.reminder(reminder_id)["channels"], ["app"])
 
-        # The phone side of the trip carries on; its status is not relayed under the new link.
-        self.assertEqual(self.report(request_id, "started")["status"], "started")
+        # Re-linking doesn't authorize a stale notification.
+        self.assertEqual(self.client.post(f"/api/v1/account/trip-requests/{request_id}/status",
+                         headers=self.device(self.alice), json={"status": "opened"}).status_code, 409)
         self.assertEqual(self.lease(), [])
 
         # The old reminder now reaches the app only.
@@ -1360,8 +1380,9 @@ class RevocationTests(IntegrationApiTestBase):
         request_id = self.create_trip()
         self.unlink("web")
         pending = self.client.get("/api/v1/account/trip-requests/pending", headers=self.device(self.alice)).json()
-        self.assertEqual([item["status"] for item in pending["requests"]], ["delivered"])
-        self.assertEqual(self.report(request_id, "started")["status"], "started")
+        self.assertEqual(pending["requests"], [])
+        self.assertEqual(self.client.post(f"/api/v1/account/trip-requests/{request_id}/status",
+                         headers=self.device(self.alice), json={"status": "started"}).status_code, 409)
         self.assertEqual(self.lease(), [])
         self.assertEqual(self.event_rows(), [])
 

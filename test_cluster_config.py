@@ -306,11 +306,13 @@ class RoleWorkerTests(unittest.TestCase):
             self.assertIsNotNone(app.state.scheduler_thread)
             self.assertTrue(app.state.scheduler_thread.is_alive())
             self.assertTrue(app.state.integration_engine._thread.is_alive())
+            self.assertTrue(app.state.announcement_dispatcher._thread.is_alive())
             self.assertTrue(Path(settings.app_db_path).exists())
             self.assertFalse(hasattr(app.state, "auth_token_resolver"))
             self.assertEqual(Path(app.state.analytics_writer.db_path), Path(settings.app_db_path))
             self.assertEqual(client.get("/health/live").status_code, 200)
         self.assertFalse(app.state.integration_engine._thread.is_alive())
+        self.assertFalse(app.state.announcement_dispatcher._thread.is_alive())
         self.assertFalse(app.state.scheduler_thread.is_alive())
 
     def test_scheduler_start_failure_unwinds_started_workers_and_preserves_the_error(self) -> None:
@@ -351,6 +353,7 @@ class RoleWorkerTests(unittest.TestCase):
         ) as reconcile, TestClient(app) as client:
             self.assertIsNone(app.state.scheduler_thread)
             self.assertIsNone(app.state.integration_engine)
+            self.assertIsNone(app.state.announcement_dispatcher)
             self.assertIsNotNone(app.state.auth_token_resolver)
             self.assertEqual(Path(app.state.analytics_writer.db_path), config.analytics_spool_path)
             ready = client.get("/health/ready")

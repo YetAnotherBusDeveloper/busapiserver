@@ -626,7 +626,7 @@ def evaluate_reminders(
         if "app" not in _split_channels(row["channels"]):
             continue
         try:
-            push = _send_app_reminder(settings, row, estimate)
+            push = _send_app_reminder(settings, row, estimate, fired_at=now)
         except Exception as exc:
             LOGGER.warning("reminder push failed id=%s error=%s", row["id"], type(exc).__name__)
             push = PushResult(sent=0, failed=1)
@@ -642,9 +642,12 @@ def evaluate_reminders(
     return result
 
 
-def _send_app_reminder(settings: Settings, row: sqlite3.Row, estimate: StopEstimate) -> PushResult:
+def _send_app_reminder(
+    settings: Settings, row: sqlite3.Row, estimate: StopEstimate, *, fired_at: int,
+) -> PushResult:
     details = loads_object(row["details_json"])
     minutes = max(0, round((estimate.seconds or 0) / 60))
+    stop = details.get("stop_name") or ""
     title = f"{details.get('route_name') or row['routeid']} 快到了"
     body = (
         f"約 {minutes} 分鐘後抵達 {details.get('stop_name') or ''}"
@@ -658,10 +661,12 @@ def _send_app_reminder(settings: Settings, row: sqlite3.Row, estimate: StopEstim
         kind="arrival_reminder",
         title=title,
         body=body,
+        english=(f"{details.get('route_name') or row['routeid']} arriving soon",
+                 f"About {minutes} min to {stop}" if minutes else f"Arriving at {stop}"),
         link_path=details.get("app_link") or app_route_path(
             row["routeid"], pathid=int(row["pathid"]), stopid=row["stopid"],
         ),
-        data={"reminder_id": row["id"]},
+        data={"reminder_id": row["id"], "fired_at": str(fired_at)},
         collapse_key=f"reminder-{row['id']}",
-        ttl_seconds=_EVENT_TTL_SECONDS,
+        ttl_seconds=min(_EVENT_TTL_SECONDS, max(30, (estimate.seconds or 0) + 30)),
     )
