@@ -31,6 +31,8 @@ per request. Query timestamps are not substituted for source freshness timestamp
 2. Configure `AUTH_PUBLIC_BASE_URL` to the public HTTPS **origin** of this server
    (no path/query). The same origin is issuer and basis for the `/mcp` audience.
    Existing Google/Discord login credentials and registered callback URLs are reused.
+   Apple is available when [web Sign in with Apple](README.md#sign-in-with-apple)
+   is configured. Allow its cross-site POST to `/api/v1/auth/apple-callback`.
 3. Start the existing app normally. MCP tables are created idempotently in the
    application SQLite database during startup, never in the downloadable transit DB.
 4. Preserve Authorization, Origin, Accept and MCP-Protocol-Version headers through
@@ -58,7 +60,7 @@ exactly and must use HTTPS (loopback HTTP for development); wildcards are not ac
 An absent resource parameter defaults to this server; a different resource is rejected.
 
 The user sees the client name, callback host and permission before approving.
-Google/Discord sign-in completes on the existing server callback, with a browser-bound
+Google/Discord/Apple sign-in completes on the existing server callback, with a browser-bound
 state. The temporary application token is immediately revoked and replaced with a
 10-minute HttpOnly consent session. Application tokens are never sent to an AI client.
 Consent POSTs require a CSRF token and same-origin Origin header.

@@ -79,6 +79,7 @@ class OAuthState:
     platform: AuthPlatform
     redirect_uri: str
     device_key: str
+    target_account_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -180,7 +181,7 @@ def validate_platform(value: str) -> AuthPlatform:
 
 def validate_provider(value: str) -> AuthProvider:
     normalized = value.strip().lower()
-    if normalized in {"discord", "google"}:
+    if normalized in {"discord", "google", "apple"}:
         return normalized  # type: ignore[return-value]
     raise AuthError("Invalid auth provider.")
 
@@ -202,7 +203,7 @@ def normalize_redirect_uri(value: str | None, platform: AuthPlatform) -> str:
 
     if (
         parsed.scheme.lower() != "https"
-        or (parsed.hostname or "").lower() != "busapp.avianjay.sbs"
+        or parsed.netloc.lower() != "busapp.avianjay.sbs"
         or not parsed.path.startswith("/")
     ):
         raise AuthError("Invalid web redirect URI.")
@@ -358,9 +359,17 @@ def create_oauth_state(
     platform: AuthPlatform,
     redirect_uri: str,
     device_key: str,
+    target_account_id: int | None = None,
 ) -> str:
+    if provider == "apple":
+        if platform != "web":
+            raise AuthError("Use native Apple sign-in for the app.")
+        if not apple_auth.web_configured(settings):
+            raise AuthError("Apple web sign-in is not configured.", status_code=503)
     now = int(time.time())
-    state = secrets.token_urlsafe(32)
+    # The prefix is covered by state_hash. A deleted link context must never
+    # turn into a login that replaces the original account on this device.
+    state = ("link." if target_account_id is not None else "") + secrets.token_urlsafe(32)
     with get_connection(settings.app_db_path) as connection:
         connection.execute(
             """
@@ -378,44 +387,21 @@ def create_oauth_state(
                 now + settings.auth_state_ttl_seconds,
             ),
         )
+        if target_account_id is not None:
+            connection.execute(
+                """
+                INSERT INTO auth_link_state_contexts
+                    (state_hash, target_account_id, created_at, expires_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (_sha256(state), target_account_id, now, now + settings.auth_state_ttl_seconds),
+            )
         connection.execute(
             "DELETE FROM auth_oauth_states WHERE expires_at < ? OR used_at IS NOT NULL",
-            (now - settings.auth_state_ttl_seconds,),
-        )
-        connection.commit()
-    return state
-
-
-def create_link_oauth_state_context(
-    settings: Settings,
-    *,
-    state: str,
-    target_account_id: int,
-) -> None:
-    now = int(time.time())
-    with get_connection(settings.app_db_path) as connection:
-        connection.execute(
-            """
-            INSERT INTO auth_link_state_contexts
-                (state_hash, target_account_id, created_at, expires_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(state_hash) DO UPDATE SET
-                target_account_id = excluded.target_account_id,
-                created_at = excluded.created_at,
-                expires_at = excluded.expires_at
-            """,
-            (
-                _sha256(state),
-                target_account_id,
-                now,
-                now + settings.auth_state_ttl_seconds,
-            ),
-        )
-        connection.execute(
-            "DELETE FROM auth_link_state_contexts WHERE expires_at < ?",
             (now,),
         )
         connection.commit()
+    return state
 
 
 def consume_oauth_state(
@@ -430,9 +416,11 @@ def consume_oauth_state(
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
-                SELECT provider, platform, redirect_uri, device_key, expires_at, used_at
-                FROM auth_oauth_states
-                WHERE state_hash = ?
+                SELECT s.provider, s.platform, s.redirect_uri, s.device_key, s.expires_at,
+                       s.used_at, l.target_account_id, l.expires_at AS link_expires_at
+                FROM auth_oauth_states s
+                LEFT JOIN auth_link_state_contexts l ON l.state_hash = s.state_hash
+                WHERE s.state_hash = ?
                 """,
                 (_sha256(state),),
             ).fetchone()
@@ -444,6 +432,14 @@ def consume_oauth_state(
                 raise AuthError("OAuth state was already used.")
             if int(row["expires_at"]) < now:
                 raise AuthError("OAuth state expired.")
+            if state.startswith("link.") and row["target_account_id"] is None:
+                raise AuthError("OAuth link expired.")
+            if row["target_account_id"] is not None:
+                if int(row["link_expires_at"]) < now:
+                    raise AuthError("OAuth link expired.")
+                connection.execute(
+                    "DELETE FROM auth_link_state_contexts WHERE state_hash = ?", (_sha256(state),)
+                )
             connection.execute(
                 "UPDATE auth_oauth_states SET used_at = ? WHERE state_hash = ?",
                 (now, _sha256(state)),
@@ -458,34 +454,8 @@ def consume_oauth_state(
         platform=row["platform"],
         redirect_uri=row["redirect_uri"],
         device_key=row["device_key"],
+        target_account_id=row["target_account_id"],
     )
-
-
-def _consume_link_oauth_state_context(
-    settings: Settings,
-    *,
-    state: str,
-) -> int | None:
-    now = int(time.time())
-    with get_connection(settings.app_db_path) as connection:
-        row = connection.execute(
-            """
-            SELECT target_account_id, expires_at
-            FROM auth_link_state_contexts
-            WHERE state_hash = ?
-            """,
-            (_sha256(state),),
-        ).fetchone()
-        if row is None:
-            return None
-        connection.execute(
-            "DELETE FROM auth_link_state_contexts WHERE state_hash = ?",
-            (_sha256(state),),
-        )
-        connection.commit()
-    if int(row["expires_at"]) < now:
-        raise AuthError("OAuth state expired.")
-    return int(row["target_account_id"])
 
 
 def build_authorization_url(
@@ -495,6 +465,18 @@ def build_authorization_url(
     state: str,
 ) -> str:
     redirect_uri = callback_url(settings, provider)
+    if provider == "apple":
+        if not apple_auth.web_configured(settings):
+            raise AuthError("Apple web sign-in is not configured.", status_code=503)
+        return f"{apple_auth.APPLE_AUTHORIZE_URL}?{urlencode({
+            'client_id': settings.apple_sign_in_services_id,
+            'redirect_uri': redirect_uri,
+            'response_type': 'code',
+            'response_mode': 'form_post',
+            'scope': 'name email',
+            'state': state,
+            'nonce': apple_auth.hash_nonce(state),
+        })}"
     if provider == "discord":
         if not settings.discord_oauth_client_id:
             raise AuthError("Discord OAuth client id is not configured.", status_code=500)
@@ -544,16 +526,30 @@ def complete_oauth_flow(
     code: str,
     state: str,
     user_agent: str | None = None,
+    apple_display_name: str | None = None,
 ) -> AuthFlowResult:
     oauth_state = consume_oauth_state(settings, provider=provider, state=state)
-    target_account_id = _consume_link_oauth_state_context(settings, state=state)
+    target_account_id = oauth_state.target_account_id
+    apple_identity = None
+    refresh_token = None
     try:
-        identity = _exchange_code_for_identity(
-            settings,
-            provider=provider,
-            code=code,
-            redirect_uri=callback_url(settings, provider),
-        )
+        if provider == "apple":
+            apple_identity, refresh_token = apple_auth.exchange_web_code(
+                settings, code=code, redirect_uri=callback_url(settings, provider), raw_nonce=state
+            )
+            identity = _apple_oauth_identity(apple_identity, apple_display_name)
+        else:
+            identity = _exchange_code_for_identity(
+                settings,
+                provider=provider,
+                code=code,
+                redirect_uri=callback_url(settings, provider),
+            )
+    except apple_auth.AppleAuthError as exc:
+        raise AuthError(
+            "Apple 登入失敗，請重新嘗試。", status_code=exc.status_code,
+            redirect_uri=oauth_state.redirect_uri,
+        ) from exc
     except AuthError as exc:
         exc.redirect_uri = oauth_state.redirect_uri
         raise
@@ -566,23 +562,28 @@ def complete_oauth_flow(
             redirect_uri=oauth_state.redirect_uri,
             device_name=device_name,
         )
-        return AuthFlowResult(
+        if apple_identity and not login_result.display_name:
+            login_result = replace(login_result, display_name=_stored_display_name(settings, identity))
+        result = AuthFlowResult(
             kind="login",
             redirect_uri=oauth_state.redirect_uri,
             login_result=login_result,
         )
-
-    link_result = link_oauth_identity(
-        settings,
-        target_account_id=target_account_id,
-        identity=identity,
-        redirect_uri=oauth_state.redirect_uri,
-    )
-    return AuthFlowResult(
-        kind="link",
-        redirect_uri=oauth_state.redirect_uri,
-        link_result=link_result,
-    )
+    else:
+        link_result = link_oauth_identity(
+            settings,
+            target_account_id=target_account_id,
+            identity=identity,
+            redirect_uri=oauth_state.redirect_uri,
+        )
+        result = AuthFlowResult(
+            kind="link",
+            redirect_uri=oauth_state.redirect_uri,
+            link_result=link_result,
+        )
+    if apple_identity:
+        _store_apple_refresh_token(settings, identity=apple_identity, refresh_token=refresh_token)
+    return result
 
 
 def complete_google_native_login(
@@ -755,7 +756,9 @@ def _exchange_code_for_identity(
 ) -> OAuthIdentity:
     if provider == "discord":
         return _exchange_discord_code(settings, code=code, redirect_uri=redirect_uri)
-    return _exchange_google_code(settings, code=code, redirect_uri=redirect_uri)
+    if provider == "google":
+        return _exchange_google_code(settings, code=code, redirect_uri=redirect_uri)
+    raise AuthError("This provider requires a separate authorization code exchange.")
 
 
 def _exchange_discord_code(

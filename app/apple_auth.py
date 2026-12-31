@@ -1,10 +1,8 @@
 """Sign in with Apple: identity tokens, token revocation and Apple's
 server-to-server notifications.
 
-Sign-in only needs Apple's public keys. Exchanging the authorization code for
-a refresh token, and revoking that token when an account is deleted, also need
-the team id, key id and .p8 private key from the Apple Developer account; when
-those are missing the exchange and revocation are skipped.
+Native sign-in only needs Apple's public keys. Web sign-in requires a Services
+ID and the team/key configuration for the server-side authorization code exchange.
 """
 
 from __future__ import annotations
@@ -29,6 +27,7 @@ APPLE_ISSUER = "https://appleid.apple.com"
 # trailing slash; accept both spellings there.
 APPLE_NOTIFICATION_ISSUERS = (APPLE_ISSUER, APPLE_ISSUER + "/")
 APPLE_KEYS_URL = "https://appleid.apple.com/auth/keys"
+APPLE_AUTHORIZE_URL = "https://appleid.apple.com/auth/authorize"
 APPLE_TOKEN_URL = "https://appleid.apple.com/auth/token"
 APPLE_REVOKE_URL = "https://appleid.apple.com/auth/revoke"
 APPLE_REQUEST_TIMEOUT_SECONDS = 10
@@ -98,7 +97,12 @@ def verify_identity_token(
     identity_token: str,
     raw_nonce: str,
 ) -> AppleIdentity:
-    client_ids = allowed_client_ids(settings)
+    return _verify_identity_token(identity_token, raw_nonce, allowed_client_ids(settings))
+
+
+def _verify_identity_token(
+    identity_token: str, raw_nonce: str, client_ids: tuple[str, ...]
+) -> AppleIdentity:
     if not client_ids:
         raise AppleAuthError("Sign in with Apple is not configured.", status_code=500)
     token = identity_token.strip()
@@ -121,7 +125,9 @@ def verify_identity_token(
     except jwt.InvalidTokenError as exc:
         raise AppleAuthError("Apple identity token verification failed.") from exc
 
-    if not hmac.compare_digest(str(claims["nonce"]), hash_nonce(raw_nonce)):
+    if claims["aud"] not in client_ids:
+        raise AppleAuthError("Apple identity token audience did not match.")
+    if not hmac.compare_digest(str(claims["nonce"]).encode(), hash_nonce(raw_nonce).encode()):
         raise AppleAuthError("Apple identity token nonce did not match.")
     subject = str(claims["sub"]).strip()
     if not subject:
@@ -147,6 +153,8 @@ def verify_notification(settings: Settings, *, payload: str) -> list[AppleNotifi
     Apple's examples also show an object or a list, so all three are read.
     """
     client_ids = allowed_client_ids(settings)
+    if settings.apple_sign_in_services_id:
+        client_ids += (settings.apple_sign_in_services_id,)
     if not client_ids:
         raise AppleAuthError("Sign in with Apple is not configured.", status_code=500)
     token = payload.strip()
@@ -199,6 +207,15 @@ def revocation_configured(settings: Settings) -> bool:
     )
 
 
+def web_configured(settings: Settings) -> bool:
+    return bool(
+        settings.apple_sign_in_services_id
+        and settings.apple_sign_in_services_id not in allowed_client_ids(settings)
+        and settings.auth_public_base_url.startswith("https://")
+        and revocation_configured(settings)
+    )
+
+
 def _client_secret(settings: Settings, client_id: str) -> str:
     assert settings.apple_team_id and settings.apple_sign_in_key_id
     assert settings.apple_sign_in_private_key
@@ -233,30 +250,30 @@ def _json_body(response: requests.Response) -> dict[str, Any]:
     return body if isinstance(body, dict) else {}
 
 
-def exchange_authorization_code(
+def _request_tokens(
     settings: Settings,
     *,
-    identity: AppleIdentity,
-    authorization_code: str,
-) -> str | None:
-    """Trade the one-time authorization code for a refresh token.
-
-    Returns None when revocation is not configured or no code was sent.
-    """
-    code = authorization_code.strip()
-    if not code or not revocation_configured(settings):
-        return None
+    client_id: str,
+    code: str,
+    redirect_uri: str | None = None,
+) -> tuple[str, str]:
+    try:
+        secret = _client_secret(settings, client_id)
+    except (jwt.PyJWTError, ValueError, TypeError) as exc:
+        raise AppleAuthError("Could not sign the Apple client secret.", status_code=500) from exc
     try:
         response = requests.post(
             APPLE_TOKEN_URL,
             data={
-                "client_id": identity.client_id,
-                "client_secret": _client_secret(settings, identity.client_id),
+                "client_id": client_id,
+                "client_secret": secret,
                 "code": code,
                 "grant_type": "authorization_code",
+                **({"redirect_uri": redirect_uri} if redirect_uri else {}),
             },
             headers={"Accept": "application/json"},
             timeout=APPLE_REQUEST_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
     except requests.RequestException as exc:
         raise AppleAuthError(
@@ -265,19 +282,46 @@ def exchange_authorization_code(
     body = _json_body(response)
     if response.status_code != 200:
         raise AppleAuthError(
-            f"Apple authorization code exchange failed ({body.get('error') or response.status_code}).",
+            f"Apple authorization code exchange failed ({response.status_code}).",
             status_code=502,
         )
-    refresh_token = str(body.get("refresh_token") or "").strip()
-    if not refresh_token:
+    refresh_token = body.get("refresh_token")
+    if not isinstance(refresh_token, str) or not refresh_token.strip():
         raise AppleAuthError("Apple token response had no refresh token.", status_code=502)
+    return str(body.get("id_token") or ""), refresh_token.strip()
+
+
+def exchange_web_code(
+    settings: Settings, *, code: str, redirect_uri: str, raw_nonce: str
+) -> tuple[AppleIdentity, str]:
+    """Only the back-channel ID token, never posted profile data, identifies the user."""
+    client_id = settings.apple_sign_in_services_id
+    if not client_id or not web_configured(settings):
+        raise AppleAuthError("Apple web sign-in is not configured.", status_code=503)
+    token, refresh_token = _request_tokens(
+        settings, client_id=client_id, code=code, redirect_uri=redirect_uri
+    )
+    return _verify_identity_token(token, raw_nonce, (client_id,)), refresh_token
+
+
+def exchange_authorization_code(
+    settings: Settings,
+    *,
+    identity: AppleIdentity,
+    authorization_code: str,
+) -> str | None:
+    """Native sign-in can skip the exchange when no key or code is available."""
+    code = authorization_code.strip()
+    if not code or not revocation_configured(settings):
+        return None
+    token, refresh_token = _request_tokens(settings, client_id=identity.client_id, code=code)
 
     # The response came straight from Apple over TLS, so only the subject is
     # checked: a code issued to someone else must not be stored on this
     # identity, or deleting this account would revoke their sign-in.
     try:
         issued_claims = jwt.decode(
-            str(body.get("id_token") or ""),
+            token,
             options={"verify_signature": False},
         )
     except jwt.InvalidTokenError as exc:

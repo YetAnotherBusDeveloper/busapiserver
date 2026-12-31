@@ -35,6 +35,7 @@ from app.api.journeys import router as journeys_router
 from app.api.city_buses import router as city_buses_router
 from app.api.cluster import router as cluster_router
 from app.api.integrations import router as integrations_router
+from app.auth_service import DEFAULT_WEB_REDIRECT_URI
 from app.city_buses import CityBusesService
 from app.cluster.config import ClusterConfig
 from app.cluster.middleware import ClusterMiddleware
@@ -63,7 +64,7 @@ from app.tdx_client import TDXClient
 
 LOGGER = get_logger("main")
 # DELETE covers account deletion, unlinking, push and reminder removal.
-# Cross-origin requests cannot use the auth cookie.
+# Only the Apple link start needs a cross-origin browser binding cookie.
 CORS_ALLOW_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE")
 # How often the scheduler thread surfaces to check for shutdown or a queued
 # manual sync. Short enough that stopping the server is not perceptibly delayed.
@@ -418,12 +419,33 @@ async def _stop_tunnel(app: FastAPI) -> None:
             LOGGER.exception("Failed to stop Cloudflare tunnel: %s", exc)
 
 
+class _ApiCors(CORSMiddleware):
+    def __init__(self, app, *, allow_origins, **kwargs):
+        super().__init__(app, allow_origins=allow_origins, **kwargs)
+        # Flutter Web sends a bearer token, but the browser also needs to
+        # accept Set-Cookie before leaving for Apple. Never enable credentialed
+        # CORS for other routes, wildcard origins or development origins.
+        web_origin = DEFAULT_WEB_REDIRECT_URI.rstrip("/")
+        self.apple_link = CORSMiddleware(
+            app,
+            allow_origins=[web_origin] if web_origin in allow_origins else [],
+            allow_credentials=True,
+            allow_methods=["POST"],
+            allow_headers=["Authorization", "Content-Type"],
+        )
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("path") == "/api/v1/auth/link/apple-start":
+            return await self.apple_link(scope, receive, send)
+        return await super().__call__(scope, receive, send)
+
+
 def configure_cors(app: FastAPI, origins: Sequence[str]) -> None:
     if not origins:
         return
 
     app.add_middleware(
-        CORSMiddleware,
+        _ApiCors,
         allow_origins=list(origins),
         # Account sync and account management require PUT and DELETE preflights.
         allow_methods=list(CORS_ALLOW_METHODS),

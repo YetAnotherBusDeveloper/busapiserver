@@ -7,14 +7,18 @@ import re
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.account_sync_service import upsert_sync_document
+from app.api.auth import router as auth_router
+from app.apple_auth import AppleIdentity
 from app.auth_service import OAuthIdentity, _upsert_login
 from app.db import get_connection, init_app_db, init_db
 from app.mcp_auth import SCOPE, digest
@@ -37,6 +41,7 @@ class MCPIntegrationTests(unittest.TestCase):
                 yield
 
         self.app = FastAPI(lifespan=lifespan)
+        self.app.include_router(auth_router)
         self.app.state.settings = self.settings
         self.app.state.realtime_service = SimpleNamespace(
             get_snapshot=lambda *args, **kwargs: {
@@ -428,6 +433,32 @@ class MCPIntegrationTests(unittest.TestCase):
         from app.auth_service import authenticate_token
 
         self.assertIsNone(authenticate_token(self.settings, self.login.token))
+
+    def test_apple_form_post_returns_only_a_consent_session(self):
+        consent = self.begin(self.register()).headers["location"]
+        self.assertNotIn("/oauth/login/apple", self.client.get(consent).text)
+        self.provider.settings = self.app.state.settings = replace(
+            self.settings, apple_sign_in_services_id="test.web", apple_team_id="team",
+            apple_sign_in_key_id="key", apple_sign_in_private_key="mocked",
+        )
+        self.assertIn("/oauth/login/apple", self.client.get(consent).text)
+        start = self.client.get("/oauth/login/apple?" + urlsplit(consent).query)
+        cookies = start.headers.get_list("set-cookie")
+        self.assertEqual(len(cookies), 2)
+        self.assertTrue(all("SameSite=none" in c and "Secure" in c for c in cookies))
+        state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+        identity = AppleIdentity("test-apple", "test.web", "test@example.test")
+        with patch("app.apple_auth.exchange_web_code", return_value=(identity, "test-refresh")):
+            completed = self.client.post(
+                "/api/v1/auth/apple-callback", data={"state": state, "code": "test-code"}
+            )
+        self.assertEqual(completed.status_code, 303)
+        self.assertEqual(completed.headers["location"], consent)
+        self.assertIn("yabus_mcp_session", self.client.cookies)
+        self.assertNotIn("yabus_auth_token", self.client.cookies)
+        page = self.client.get(consent).text
+        self.assertIn("test@example.test", page)
+        self.assertIn("/oauth/login/apple", page)
 
     def test_wrong_client_cannot_redeem_refresh_or_revoke_another_grant(self):
         owner, other = self.register(), self.register()
