@@ -1220,6 +1220,10 @@ python -m pytest --ignore=test_tdx_metro.py --ignore=test_tdx_tra_station_of_lin
 
 服務的隱私權政策與服務條款分別在 [PRIVACY.md](PRIVACY.md) 與 [TERMS.md](TERMS.md)，部署後也可透過 `GET /privacy-policy` 與 `GET /terms-of-service` 存取對應頁面。
 
+## 授權
+
+AGPL-3.0（與 YABus App 相同），見 [LICENSE](LICENSE)。
+
 ## Acknowledgements
 
 - TDX 運輸資料流通服務
