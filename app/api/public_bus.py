@@ -156,7 +156,7 @@ def _read_catalog(path: Path, inode: int, mtime: int, interval: int) -> dict[str
 def _page(request: Request, template: str, crumbs: list, title: str, description: str, **context):
     settings = request.app.state.settings
     origin = settings.auth_public_base_url
-    crumbs = [("YaBus", "/"), DIRECTORY, *crumbs]
+    crumbs = [("YABus", "/"), DIRECTORY, *crumbs]
     structured = {
         "@context": "https://schema.org",
         "@type": "BreadcrumbList",
@@ -166,7 +166,7 @@ def _page(request: Request, template: str, crumbs: list, title: str, description
         ],
     }
     html = TEMPLATES.get_template(template).render(
-        title=title + "｜YaBus",
+        title=title + "｜YABus",
         description=description,
         canonical=origin + crumbs[-1][1],
         origin=origin,
