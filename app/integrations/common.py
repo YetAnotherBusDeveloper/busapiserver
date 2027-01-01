@@ -39,6 +39,27 @@ def now_seconds() -> int:
     return int(time.time())
 
 
+def check_source_quota(connection, table: str, *, account_id: int, source_client: str,
+                       quota: tuple[int, int] | None, now: int) -> None:
+    """Durable per-account budget for actions that push to a phone.
+
+    Counted in app.db inside the caller's write transaction, so it holds across
+    worker processes and restarts (the in-memory request limits do not).
+    ``table`` is a fixed internal name, never caller input.
+    """
+    if quota is None:
+        return
+    limit, window = quota
+    count = connection.execute(
+        f"SELECT COUNT(*) AS c FROM {table} WHERE account_id = ? AND source_client = ? AND created_at > ?",
+        (account_id, source_client, now - window),
+    ).fetchone()["c"]
+    if count >= limit:
+        raise IntegrationError(
+            429, "rate_limited", "Too many requests to your devices; try again later.", retry_after=window
+        )
+
+
 def new_public_id(prefix: str) -> str:
     """Unguessable identifier for rows a client refers to (trip requests, reminders)."""
     return f"{prefix}_{secrets.token_urlsafe(12)}"

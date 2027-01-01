@@ -1,4 +1,5 @@
-"""Background dispatcher for arrival reminders and trip-request expiry.
+"""Background dispatcher for arrival reminders, trip-request expiry and the
+housekeeping of route shares and MCP confirmation records.
 
 Started only where ``ClusterRuntime.is_app_data_authority`` is true (the
 primary): it reads and writes app.db, and a second copy on a replica would
@@ -13,8 +14,11 @@ from __future__ import annotations
 import threading
 
 from app.config import Settings
+from app.db import get_connection
 from app.logging_utils import get_logger
 
+from .common import now_seconds
+from .mcp_access import purge_stale_records
 from .reminders import BatchSnapshotProvider, SnapshotProvider, evaluate_reminders
 from .trips import expire_trip_requests
 
@@ -55,6 +59,12 @@ class IntegrationEngine:
             expire_trip_requests(self.settings)
         except Exception:
             LOGGER.exception("trip request expiry failed")
+        try:
+            with get_connection(self.settings.app_db_path) as connection:
+                purge_stale_records(connection, now=now_seconds())
+                connection.commit()
+        except Exception:
+            LOGGER.exception("stale record purge failed")
 
     def _run(self) -> None:
         while not self._stop.wait(self.interval_seconds):

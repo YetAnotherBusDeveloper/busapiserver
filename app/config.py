@@ -301,6 +301,13 @@ class Settings:
     reminder_engine_interval_seconds: float = 30.0
     # A remote trip request nobody acted on within this many seconds expires.
     trip_request_ttl_seconds: int = 600
+    # MCP account tools (app/mcp_account_tools.py). Per account, across all of
+    # its AI clients, and per OAuth client across all accounts. Confirmed
+    # writes are budgeted per 10 minutes; every account-tool call per minute.
+    mcp_account_calls_per_minute: int = 60
+    mcp_client_calls_per_minute: int = 1200
+    mcp_account_writes_per_10_minutes: int = 20
+    mcp_client_writes_per_10_minutes: int = 600
 
     def __post_init__(self) -> None:
         if self.app_db_path is None:
@@ -490,6 +497,10 @@ class Settings:
                 os.getenv("REMINDER_ENGINE_INTERVAL_SECONDS", "30")
             ),
             trip_request_ttl_seconds=int(os.getenv("TRIP_REQUEST_TTL_SECONDS", "600")),
+            mcp_account_calls_per_minute=int(os.getenv("MCP_ACCOUNT_CALLS_PER_MINUTE", "60")),
+            mcp_client_calls_per_minute=int(os.getenv("MCP_CLIENT_CALLS_PER_MINUTE", "1200")),
+            mcp_account_writes_per_10_minutes=int(os.getenv("MCP_ACCOUNT_WRITES_PER_10_MINUTES", "20")),
+            mcp_client_writes_per_10_minutes=int(os.getenv("MCP_CLIENT_WRITES_PER_10_MINUTES", "600")),
         )
 
     def require_tdx_credentials(self) -> None:

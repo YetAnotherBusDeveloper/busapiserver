@@ -10,7 +10,14 @@ location at all, only the stop the user picked.
 Rules
 -----
 * A reminder is either **recurring** (weekdays + a time window, Taiwan time)
-  or **once** (active from now for up to three hours).
+  or **once**: active from now for up to three hours, or a single window on a
+  date up to seven days ahead (``once_from`` .. ``once_until``).
+* Reminders created through an MCP client record it (``source='mcp'``,
+  ``source_grant_id``) but do not depend on it: they are the user's reminders
+  and keep running after the authorization ends (see ``mcp_access``).
+* Each channel's latest hand-off is kept apart from whether it fired:
+  ``last_app_push_status`` (``sent`` = accepted by FCM, not a device receipt)
+  and ``last_discord_status`` (``queued`` / ``delivered`` / ``failed``).
 * It fires at most once per occurrence (per window per day, or once): ETA
   estimates jump around, and a reminder that fires, un-fires and fires again
   is worse than useless.
@@ -36,11 +43,12 @@ from app.db import get_connection
 from app.logging_utils import get_logger
 from app.sync_realtime import REALTIME_MAX_AGE_SECONDS, STALE_REASON_STOP_AGE
 
-from .actors import AccountActor
+from .actors import AccountActor, assert_still_authorized
 from .common import IntegrationError, dumps, loads_object, new_public_id, now_seconds
 from .events import enqueue_event, notify_new_events
 from .links import (
     DISCORD_CLIENT_ID,
+    LINK_REVOKED_ERROR,
     SCOPE_REMINDERS_WRITE,
     IntegrationLink,
     active_discord_link,
@@ -56,6 +64,8 @@ TAIPEI = timezone(timedelta(hours=8))
 CHANNELS = ("discord", "app")
 MAX_REMINDERS_PER_ACCOUNT = 20
 MAX_ONCE_MINUTES = 180
+MAX_ONCE_DAYS_AHEAD = 7
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MIN_THRESHOLD_MINUTES = 1
 MAX_THRESHOLD_MINUTES = 30
 _EVENT_TTL_SECONDS = 600
@@ -87,11 +97,42 @@ class Schedule:
     window_start: int | None
     window_end: int | None
     once_until: int | None
+    # A one-time window that starts later (``{date, start, end}``). None keeps
+    # the original meaning of a one-time reminder: active from creation.
+    once_from: int | None = None
+
+
+def _parse_once_window(raw: dict[str, Any], *, now: int) -> Schedule:
+    text = f"{raw.get('date') or ''}".strip()
+    if not _DATE_RE.fullmatch(text):
+        raise IntegrationError(422, "invalid_schedule", "date must look like 2027-01-31.")
+    try:
+        day = datetime.strptime(text, "%Y-%m-%d").replace(tzinfo=TAIPEI)
+    except ValueError:
+        raise IntegrationError(422, "invalid_schedule", "date is not a valid day.") from None
+    start = _parse_hhmm(raw.get("start"), "start")
+    end = _parse_hhmm(raw.get("end"), "end")
+    if end <= start:
+        raise IntegrationError(422, "invalid_schedule", "end must be after start (same day).")
+    if end - start > 6 * 60:
+        raise IntegrationError(422, "invalid_schedule", "A window can be at most 6 hours long.")
+    once_from = int((day + timedelta(minutes=start)).timestamp())
+    once_until = int((day + timedelta(minutes=end)).timestamp())
+    if once_until <= now:
+        raise IntegrationError(422, "invalid_schedule", "That window has already ended.")
+    if once_from > now + MAX_ONCE_DAYS_AHEAD * 86400:
+        raise IntegrationError(
+            422, "invalid_schedule", f"A one-time window can start at most {MAX_ONCE_DAYS_AHEAD} days ahead."
+        )
+    return Schedule(weekdays=None, window_start=None, window_end=None, once_until=once_until,
+                    once_from=max(once_from, now))
 
 
 def parse_schedule(raw: Any, *, now: int) -> Schedule:
     if not isinstance(raw, dict):
         raise IntegrationError(422, "invalid_schedule", "schedule must be an object.")
+    if "date" in raw:
+        return _parse_once_window(raw, now=now)
     if "once_minutes" in raw:
         minutes = raw["once_minutes"]
         if not isinstance(minutes, int) or isinstance(minutes, bool) or not 5 <= minutes <= MAX_ONCE_MINUTES:
@@ -142,12 +183,36 @@ def _normalize_threshold(raw: Any) -> int:
     return raw
 
 
+def reminder_state(row: sqlite3.Row) -> str:
+    """One word for what the reminder is doing, derived from stored fields:
+    ``active``, ``paused`` (switched off by the user), ``completed`` (a
+    one-time reminder that fired), ``expired`` (a one-time window ended without
+    firing) or ``disabled`` (its only channel, Discord, was unlinked)."""
+    if row["enabled"]:
+        return "active"
+    if row["once_until"] is not None and row["last_status"] == "expired":
+        return "expired"
+    if row["once_until"] is not None and row["last_occurrence"] == "once":
+        return "completed"
+    if (row["last_delivery_error"] or "") == f"discord: {LINK_REVOKED_ERROR}":
+        return "disabled"
+    return "paused"
+
+
+def _delivery(status: str | None, at: int | None) -> dict[str, Any] | None:
+    return {"status": status, "at": int(at) if at is not None else None} if status else None
+
+
 def _reminder_payload(row: sqlite3.Row) -> dict[str, Any]:
     details = loads_object(row["details_json"])
     weekdays = [int(day) for day in (row["weekdays"] or "").split(",") if day]
     schedule: dict[str, Any]
     if row["once_until"] is not None:
-        schedule = {"type": "once", "until": int(row["once_until"])}
+        schedule = {
+            "type": "once",
+            "until": int(row["once_until"]),
+            "from": int(row["once_from"]) if row["once_from"] is not None else None,
+        }
     else:
         schedule = {
             "type": "weekly",
@@ -169,13 +234,22 @@ def _reminder_payload(row: sqlite3.Row) -> dict[str, Any]:
         "schedule": schedule,
         "channels": (row["channels"] or "").split(","),
         "enabled": bool(row["enabled"]),
+        "state": reminder_state(row),
         "source": row["source_client"] or "app",
+        "source_name": details.get("source_name"),
         "created_at": int(row["created_at"]),
         "updated_at": int(row["updated_at"]),
         "last_fired_at": int(row["last_fired_at"]) if row["last_fired_at"] is not None else None,
         "last_status": row["last_status"],
         "last_status_at": int(row["last_status_at"]) if row["last_status_at"] is not None else None,
         "last_delivery_error": row["last_delivery_error"],
+        # The latest hand-off per channel. app "sent" = accepted by FCM (not a
+        # device receipt); discord "queued" = waiting for the bot, "delivered"
+        # = Discord accepted the DM.
+        "delivery": {
+            "app": _delivery(row["last_app_push_status"], row["last_app_push_at"]),
+            "discord": _delivery(row["last_discord_status"], row["last_discord_status_at"]),
+        },
     }
 
 
@@ -207,8 +281,13 @@ def _resolve_discord_link(
     return link
 
 
-def create_reminder(settings: Settings, *, actor: AccountActor, body: dict[str, Any]) -> dict[str, Any]:
-    now = now_seconds()
+def preview_reminder(
+    settings: Settings, *, actor: AccountActor, body: dict[str, Any], now: int | None = None
+) -> dict[str, Any]:
+    """Validate a new reminder without writing anything: route, direction,
+    stop, threshold, schedule, channels, and whether a Discord channel has a
+    link in force. Names come from the server's static data."""
+    now = now_seconds() if now is None else now
     try:
         pathid = int(body.get("pathid"))
     except (TypeError, ValueError):
@@ -224,6 +303,58 @@ def create_reminder(settings: Settings, *, actor: AccountActor, body: dict[str, 
     warnings = []
     if "app" in channels and not device_push_entries(settings, account_id=actor.account_id):
         warnings.append("no_push_device")
+    if "discord" in channels:
+        with get_connection(settings.app_db_path) as connection:
+            _resolve_discord_link(connection, actor, channels)
+    return {
+        "pathid": pathid,
+        "threshold": threshold,
+        "schedule": schedule,
+        "channels": channels,
+        "described": described,
+        "stop": stop,
+        "warnings": warnings,
+    }
+
+
+def _find_identical(
+    connection: sqlite3.Connection, *, account_id: int, routeid: str, pathid: int, stopid: str,
+    threshold: int, schedule: Schedule, channels: tuple[str, ...], now: int,
+) -> sqlite3.Row | None:
+    """An enabled reminder that already does exactly this (a retried or
+    repeated request must not create a second one)."""
+    for row in connection.execute(
+        """SELECT * FROM arrival_reminders WHERE account_id = ? AND enabled = 1 AND routeid = ?
+           AND pathid = ? AND stopid = ? AND threshold_minutes = ?""",
+        (account_id, routeid, pathid, stopid, threshold),
+    ).fetchall():
+        if sorted(_split_channels(row["channels"])) != sorted(channels):
+            continue
+        if schedule.once_until is None:
+            if (
+                row["once_until"] is None
+                and row["weekdays"] == ",".join(str(day) for day in schedule.weekdays or ())
+                and row["window_start_minute"] == schedule.window_start
+                and row["window_end_minute"] == schedule.window_end
+            ):
+                return row
+        elif row["once_until"] is not None and abs(int(row["once_until"]) - schedule.once_until) <= 300 and (
+            schedule.once_from is None or row["once_from"] is None
+            or abs(int(row["once_from"]) - schedule.once_from) <= 300
+        ) and int(row["once_until"]) > now:
+            return row
+    return None
+
+
+def create_reminder(
+    settings: Settings, *, actor: AccountActor, body: dict[str, Any], dedupe: bool = False
+) -> dict[str, Any]:
+    now = now_seconds()
+    checked = preview_reminder(settings, actor=actor, body=body, now=now)
+    pathid, threshold, schedule, channels = (
+        checked["pathid"], checked["threshold"], checked["schedule"], checked["channels"],
+    )
+    described, stop, warnings = checked["described"], checked["stop"], checked["warnings"]
 
     details = {
         "route_name": described["route_name"],
@@ -231,54 +362,70 @@ def create_reminder(settings: Settings, *, actor: AccountActor, body: dict[str, 
         "stop_name": stop["name"],
         "app_link": app_route_path(described["routeid"], pathid=pathid, stopid=stop["stopid"]),
     }
+    if actor.kind == "mcp":
+        details["source_name"] = actor.client_name
     reminder_id = new_public_id("rem")
+    duplicate = False
     with get_connection(settings.app_db_path) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
-            count = connection.execute(
-                "SELECT COUNT(*) AS c FROM arrival_reminders WHERE account_id = ?", (actor.account_id,)
-            ).fetchone()["c"]
-            if count >= MAX_REMINDERS_PER_ACCOUNT:
-                raise IntegrationError(
-                    409,
-                    "reminder_limit",
-                    f"You already have {MAX_REMINDERS_PER_ACCOUNT} reminders; delete one first.",
+            assert_still_authorized(connection, actor, SCOPE_REMINDERS_WRITE)
+            existing = _find_identical(
+                connection, account_id=actor.account_id, routeid=described["routeid"], pathid=pathid,
+                stopid=stop["stopid"], threshold=threshold, schedule=schedule, channels=channels, now=now,
+            ) if dedupe else None
+            if existing is not None:
+                reminder_id, duplicate = existing["id"], True
+                connection.commit()
+            else:
+                count = connection.execute(
+                    "SELECT COUNT(*) AS c FROM arrival_reminders WHERE account_id = ?", (actor.account_id,)
+                ).fetchone()["c"]
+                if count >= MAX_REMINDERS_PER_ACCOUNT:
+                    raise IntegrationError(
+                        409,
+                        "reminder_limit",
+                        f"You already have {MAX_REMINDERS_PER_ACCOUNT} reminders; delete one first.",
+                    )
+                discord_link = _resolve_discord_link(connection, actor, channels)
+                connection.execute(
+                    """
+                    INSERT INTO arrival_reminders
+                        (id, account_id, routeid, pathid, stopid, details_json, threshold_minutes,
+                         weekdays, window_start_minute, window_end_minute, once_until, once_from, channels,
+                         discord_link_id, enabled, source_client, source_grant_id, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    """,
+                    (
+                        reminder_id,
+                        actor.account_id,
+                        described["routeid"],
+                        pathid,
+                        stop["stopid"],
+                        dumps(details),
+                        threshold,
+                        ",".join(str(day) for day in schedule.weekdays) if schedule.weekdays else None,
+                        schedule.window_start,
+                        schedule.window_end,
+                        schedule.once_until,
+                        schedule.once_from,
+                        ",".join(channels),
+                        discord_link.id if discord_link is not None else None,
+                        actor.source_client,
+                        actor.grant_id if actor.kind == "mcp" else None,
+                        now,
+                        now,
+                    ),
                 )
-            discord_link = _resolve_discord_link(connection, actor, channels)
-            connection.execute(
-                """
-                INSERT INTO arrival_reminders
-                    (id, account_id, routeid, pathid, stopid, details_json, threshold_minutes,
-                     weekdays, window_start_minute, window_end_minute, once_until, channels,
-                     discord_link_id, enabled, source_client, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-                """,
-                (
-                    reminder_id,
-                    actor.account_id,
-                    described["routeid"],
-                    pathid,
-                    stop["stopid"],
-                    dumps(details),
-                    threshold,
-                    ",".join(str(day) for day in schedule.weekdays) if schedule.weekdays else None,
-                    schedule.window_start,
-                    schedule.window_end,
-                    schedule.once_until,
-                    ",".join(channels),
-                    discord_link.id if discord_link is not None else None,
-                    actor.client_id if actor.kind == "service" else "app",
-                    now,
-                    now,
-                ),
-            )
-            connection.commit()
+                connection.commit()
         except Exception:
             connection.rollback()
             raise
         row = connection.execute("SELECT * FROM arrival_reminders WHERE id = ?", (reminder_id,)).fetchone()
     payload = _reminder_payload(row)
     payload["warnings"] = warnings
+    if dedupe:
+        payload["duplicate"] = duplicate
     return payload
 
 
@@ -322,6 +469,7 @@ def update_reminder(
             window_start_minute=schedule.window_start,
             window_end_minute=schedule.window_end,
             once_until=schedule.once_until,
+            once_from=schedule.once_from,
             last_occurrence=None,
         )
     if not updates:
@@ -332,6 +480,7 @@ def update_reminder(
     with get_connection(settings.app_db_path) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
+            assert_still_authorized(connection, actor, SCOPE_REMINDERS_WRITE)
             current = _load_own(connection, account_id=actor.account_id, reminder_id=reminder_id)
             if new_channels is not None:
                 link = _resolve_discord_link(connection, actor, new_channels)
@@ -362,13 +511,66 @@ def update_reminder(
     return _reminder_payload(row)
 
 
-def delete_reminder(settings: Settings, *, account_id: int, reminder_id: str) -> None:
+def schedule_view(schedule: Schedule) -> dict[str, Any]:
+    """A parsed schedule in the same shape reminder payloads use."""
+    if schedule.once_until is not None:
+        return {"type": "once", "until": schedule.once_until, "from": schedule.once_from}
+    return {
+        "type": "weekly",
+        "weekdays": list(schedule.weekdays or ()),
+        "start": _format_minute(schedule.window_start),
+        "end": _format_minute(schedule.window_end),
+        "timezone": "Asia/Taipei",
+    }
+
+
+def preview_update(
+    settings: Settings, *, actor: AccountActor, reminder_id: str, body: dict[str, Any]
+) -> dict[str, Any]:
+    """Validate an update without writing: the reminder as it is and what would change."""
+    now = now_seconds()
+    changes: dict[str, Any] = {}
+    if "enabled" in body:
+        if not isinstance(body["enabled"], bool):
+            raise IntegrationError(422, "invalid_enabled", "enabled must be a boolean.")
+        changes["enabled"] = body["enabled"]
+    if "threshold_minutes" in body:
+        changes["threshold_minutes"] = _normalize_threshold(body["threshold_minutes"])
+    if "channels" in body:
+        changes["channels"] = list(_normalize_channels(body["channels"]))
+    if "schedule" in body:
+        changes["schedule"] = schedule_view(parse_schedule(body["schedule"], now=now))
+    if not changes:
+        raise IntegrationError(422, "nothing_to_update", "No supported fields to update.")
+    current = get_reminder(settings, account_id=actor.account_id, reminder_id=reminder_id)
+    channels = changes.get("channels", current["channels"])
+    if "discord" in channels and ("channels" in changes or changes.get("enabled") is True):
+        with get_connection(settings.app_db_path) as connection:
+            _resolve_discord_link(connection, actor, channels)
+    return {"current": current, "changes": changes}
+
+
+def get_reminder(settings: Settings, *, account_id: int, reminder_id: str) -> dict[str, Any]:
     with get_connection(settings.app_db_path) as connection:
-        _load_own(connection, account_id=account_id, reminder_id=reminder_id)
-        connection.execute(
-            "DELETE FROM arrival_reminders WHERE id = ? AND account_id = ?", (reminder_id, account_id)
-        )
-        connection.commit()
+        return _reminder_payload(_load_own(connection, account_id=account_id, reminder_id=reminder_id))
+
+
+def delete_reminder(
+    settings: Settings, *, account_id: int, reminder_id: str, actor: AccountActor | None = None
+) -> None:
+    with get_connection(settings.app_db_path) as connection:
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            if actor is not None:
+                assert_still_authorized(connection, actor, SCOPE_REMINDERS_WRITE)
+            _load_own(connection, account_id=account_id, reminder_id=reminder_id)
+            connection.execute(
+                "DELETE FROM arrival_reminders WHERE id = ? AND account_id = ?", (reminder_id, account_id)
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
 
 
 # --- evaluation -----------------------------------------------------------
@@ -438,8 +640,10 @@ def estimate_for_stop(snapshot: dict[str, Any] | None, *, pathid: int, stopid: s
 def _occurrence(row: sqlite3.Row, local_now: datetime, now: int) -> str | None:
     """The occurrence key if the reminder is active right now, else None."""
     if row["once_until"] is not None:
+        if row["once_from"] is not None and now < int(row["once_from"]):
+            return None  # a one-time window that has not started yet
         return "once" if now <= int(row["once_until"]) else None
-    weekdays = {int(day) for day in (row["weekdays"] or "").split(",") if day}
+    weekdays ={int(day) for day in (row["weekdays"] or "").split(",") if day}
     minute = local_now.hour * 60 + local_now.minute
     if local_now.isoweekday() not in weekdays:
         return None
@@ -603,14 +807,20 @@ def evaluate_reminders(
                 result.fired += 1
                 payload = _reminder_payload(row)
                 payload.update(eta_seconds=estimate.seconds, occurrence=key, fired_at=now)
-                notify = _queue_discord(
+                queued = _queue_discord(
                     connection,
                     row,
                     kind="arrival_reminder",
                     payload=payload,
                     dedupe_key=f"reminder:{row['id']}:{key}",
                     now=now,
-                ) or notify
+                )
+                notify = queued or notify
+                if queued or "discord" in _split_channels(row["channels"]):
+                    connection.execute(
+                        "UPDATE arrival_reminders SET last_discord_status = ?, last_discord_status_at = ? WHERE id = ?",
+                        ("queued" if queued else "skipped:link_inactive", now, row["id"]),
+                    )
                 fired_rows.append((row, estimate))
             connection.commit()
         except Exception:
@@ -622,6 +832,7 @@ def evaluate_reminders(
     # These occurrences are already committed. A failed send must not cost
     # the rest of the batch its only delivery attempt for this window.
     delivery_errors = []
+    push_statuses = []
     for row, estimate in fired_rows:
         if "app" not in _split_channels(row["channels"]):
             continue
@@ -630,14 +841,22 @@ def evaluate_reminders(
         except Exception as exc:
             LOGGER.warning("reminder push failed id=%s error=%s", row["id"], type(exc).__name__)
             push = PushResult(sent=0, failed=1)
+        # "sent" is FCM acceptance for at least one device, not a device receipt.
+        push_statuses.append((push.status, now, row["id"], now))
         if push.sent == 0:
             delivery_errors.append((f"app: {push.status}", row["id"], now))
-    if delivery_errors:
+    if push_statuses:
         with get_connection(settings.app_db_path) as connection:
             connection.executemany(
-                "UPDATE arrival_reminders SET last_delivery_error = ? WHERE id = ? AND last_fired_at = ?",
-                delivery_errors,
+                """UPDATE arrival_reminders SET last_app_push_status = ?, last_app_push_at = ?
+                   WHERE id = ? AND last_fired_at = ?""",
+                push_statuses,
             )
+            if delivery_errors:
+                connection.executemany(
+                    "UPDATE arrival_reminders SET last_delivery_error = ? WHERE id = ? AND last_fired_at = ?",
+                    delivery_errors,
+                )
             connection.commit()
     return result
 

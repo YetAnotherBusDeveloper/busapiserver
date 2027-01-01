@@ -2,7 +2,7 @@
 
 YABus Discord Bot（獨立 repo：`YetAnotherBusDeveloper/yabus-discord-bot`）只透過本文件描述的 HTTP API 存取使用者資料；BusAPI 是唯一的權威來源，Bot 不直接讀寫資料庫，也不保存使用者的收藏、提醒或裝置資料。
 
-這組 API 並非 Discord 專用：`/api/v1/account/**` 下的收藏、裝置、遠端行程與到站提醒同樣可由 App／Web 以裝置權杖呼叫，Discord 只是其中一個 client。
+這組 API 並非 Discord 專用：`/api/v1/account/**` 下的收藏、裝置、遠端行程與到站提醒同樣可由 App／Web 以裝置權杖呼叫，Discord 只是其中一個 client。AI 用戶端（MCP，見 [MCP.md](MCP.md)）也透過同一套 `app/integrations` service、資料表與推播管線操作，但不經過 Bot、不使用 Bot 服務權杖，也不呼叫這些 REST 端點。
 
 ## 設定
 
@@ -30,7 +30,7 @@ App 推播（遠端行程、App 提醒）沿用 `FCM_SERVICE_ACCOUNT_JSON`／`FC
   1. 使用者在 Discord 執行 `/yabus link`，Bot 呼叫 `POST /api/v1/integrations/discord/link-requests`，取得一次性代碼與網址 `{AUTH_PUBLIC_BASE_URL}/account#discord_link=CODE`（代碼只以雜湊保存，預設 10 分鐘，單次使用；同一 Discord 使用者再次要求時舊代碼失效）。代碼放在 URL fragment，不會出現在伺服器或 proxy 日誌。
   2. 使用者在帳戶頁登入（未登入時登入後會自動回到核准畫面），看到 Bot 要求的權限後按「允許連結」。
   3. 核准要求目前帳號**已連結同一個 Discord 身分**（否則 403 `discord_identity_mismatch`，頁面會引導先「連結 Discord」）。這可防止別人把自己的代碼轉傳給受害者、騙取受害者核准（consent phishing）。
-- **權限範圍（scopes）**：`favorites:read`、`devices:read`、`trips:write`、`reminders:write`。Bot 無法登入、登出、管理裝置、修改收藏或讀取位置。
+- **權限範圍（scopes）**：`favorites:read`、`devices:read`、`trips:write`、`reminders:write`。Bot 無法登入、登出、管理裝置、修改收藏或讀取位置。新增的 `trips:read`、`reminders:read`、`notifications:write` 只用於 MCP 授權，不會加到新舊 Discord 連結；Bot 沿用的列表端點仍以 `trips:write`／`reminders:write` 授權，行為不變。
 - **取消連結**：網頁帳戶頁「Discord Bot 連結」卡片、`DELETE /api/v1/account/integrations/links/{id}`，或 Bot 的 `/yabus unlink`（`POST /api/v1/integrations/discord/unlink`）。
 - **自行刪除帳號**：一併刪除該帳號的連結、裝置推播綁定、提醒、行程要求、事件佇列，以及目前 Discord 身分的連結申請，不必等 Bot 再次輪詢。已送至 Discord 的訊息無法收回。
 - **對外派送綁定連結**：提醒的 Discord 通道（`arrival_reminders.discord_link_id`）、遠端行程的狀態回報（`trip_requests.source_link_id`）與每個待送事件（`integration_events.link_id`）都綁定建立時的連結 ID。事件**入列時**與 **Bot 租用時**都會重新確認該連結仍有效：未撤銷、帳號仍存在且仍擁有同一個 Discord 身分、具備對應 scope（提醒 `reminders:write`、行程 `trips:write`）；不符者不入列，或在租用時標為失敗（`last_error=link_inactive`），不會交給 Bot。
@@ -76,6 +76,7 @@ App 推播（遠端行程、App 提醒）沿用 `FCM_SERVICE_ACCOUNT_JSON`／`FC
 | `GET /api/v1/account/trip-requests[/{id}]` | `trips:write` | 最近的要求／單一要求 |
 | `POST /api/v1/account/trip-requests/{id}/cancel` | `trips:write` | 取消尚未開始的要求 |
 | `GET/POST /api/v1/account/reminders`、`PATCH/DELETE .../{id}` | `reminders:write` | 到站提醒 |
+| `POST /api/v1/account/route-shares`、`GET .../{id}` | `notifications:write` | 把路線（可選方向、站牌）推送到帳號的裝置，`{device_id, routeid, pathid?, stopid?}`。Discord 連結沒有此 scope（403），目前供裝置權杖與 MCP 使用 |
 
 ### 裝置專用（只接受裝置權杖）
 
@@ -86,6 +87,7 @@ App 推播（遠端行程、App 提醒）沿用 `FCM_SERVICE_ACCOUNT_JSON`／`FC
 | `PUT /api/v1/account/devices/current/foreground-trip` | `{platform: ios｜android, enabled: true｜false}`，目前登入的手機可明確宣告或撤回「到前景時詢問」能力。不得傳入裝置 ID、推播 token 或位置。 |
 | `GET /api/v1/account/trip-requests/pending` | 這台裝置尚未處理的要求（無推播時於 App 回到前景時拉取） |
 | `POST /api/v1/account/trip-requests/{id}/status` | `{status: delivered｜opened｜started｜declined｜failed, reason?}` |
+| `POST /api/v1/account/route-shares/{id}/opened` | 目標裝置（同一登入）回報使用者點開了路線推送 |
 | `GET/DELETE /api/v1/account/integrations/links[/{id}]`、`POST /api/v1/account/integrations/link-requests/preview｜approve` | 帳戶頁管理與核准連結 |
 
 ## 遠端開始乘車追蹤
@@ -102,17 +104,26 @@ App 推播（遠端行程、App 提醒）沿用 `FCM_SERVICE_ACCOUNT_JSON`／`FC
 
 ## 到站提醒
 
-- 排程：每週時段（`{weekdays:[1..7], start:"HH:MM", end:"HH:MM"}`，Asia/Taipei，`start < end`，最長 6 小時）或單次（`{once_minutes: 5..180}`）。
+- 排程：每週時段（`{weekdays:[1..7], start:"HH:MM", end:"HH:MM"}`，Asia/Taipei，`start < end`，最長 6 小時）、單次（`{once_minutes: 5..180}`，從現在開始），或指定日期的單次時段（`{date:"YYYY-MM-DD", start, end}`，最多 7 天後、最長 6 小時，回應的 `schedule` 為 `{type:"once", from, until}`；舊格式 `from` 為 `null`）。
 - `threshold_minutes` 1–30；`channels` 為 `discord`、`app` 或兩者；每個帳號最多 20 個。
 - 背景工作（primary，預設每 30 秒）將當輪需要的路線合併查詢，沿用即時服務的城市批次與快取。若整條路線只是因部分站牌過舊而標記 `stale`（`stale_reason=stop_age`），仍逐站判斷；更新失敗、快取逾期或原因不明的 `stale` 資料不觸發。本站必須有觀測時間，觀測與倒數基準都不得超過 90 秒。以 `eta_reference_at` 為倒數基準，取最早到站的車輛。
 - 每個時段（每天）最多觸發一次；單次提醒觸發後自動停用，時段結束仍未觸發則送出 `arrival_reminder_expired`。
 - `last_status`：`waiting`、`no_realtime`（無即時資料）、`not_operating`（未發車／末班已過等訊息）、`fired`、`expired`。
 - App 推播類型 `arrival_reminder`，點擊開啟該站的路線頁。單一裝置或帳號傳送失敗不影響其他收件人；整個帳號都未送達時，`last_delivery_error` 會記錄 `app: failed` 或略過原因。FCM 回報失效時只清除當次傳送使用的綁定，不會刪除裝置剛更新的 token。
+- 提醒物件另有附加欄位（舊 client 可忽略）：`state`（`active`、`paused`、`completed`＝單次已觸發、`expired`＝單次時段結束未觸發、`disabled`＝唯一通道 Discord 已取消連結）、`source_name`（AI 用戶端名稱，僅供標示），以及各通道最近一次交付 `delivery.app`（`sent`＝FCM 已接受，不代表裝置收到）與 `delivery.discord`（`queued`、`delivered`＝Discord 已接受私訊、`failed`、`skipped:link_inactive`）。`enabled`、`last_status`、`last_delivery_error` 的意義不變，暫停仍是 `enabled:false`。
+
+## AI 用戶端（MCP）
+
+- MCP 工具直接呼叫同一套 service：提醒、行程要求與路線推送寫入相同資料表，由相同背景工作與推播管線派送。Bot 不代轉 MCP 要求，MCP 也無法取得 Bot 服務權杖或冒用已連結的 Discord 使用者。
+- AI 建立的提醒與行程要求 `source` 為 `mcp`，`source_name` 為用戶端註冊的名稱。它們屬於使用者帳號：`/remind list`、App 與網頁都會列出並可管理；撤銷 AI 授權後提醒仍照常運作（使用者可在 `/oauth/connections` 選擇一併暫停）。
+- AI 建立含 `discord` 通道的提醒時，與 App 建立時相同，綁定帳號目前有效、具 `reminders:write` 的 Discord 連結；沒有則 422 `discord_not_linked`。觸發時一樣以 `arrival_reminder` 事件交給 Bot，沒有新增事件種類，既有 Bot 不需更新也能送達。
+- AI 建立的乘車要求不會以 `trip_request_status` 回報到 Discord（它不是從 Discord 連結建立的）；AI 以 `get_trip_status` 查詢。AI 授權撤銷或過期時，其尚未完成的要求會取消，手機端拉取與推播前也會重新檢查。
+- 撤銷 Discord 連結不影響 MCP 授權，撤銷 MCP 授權也不影響 Discord 連結。兩者共用每個帳號 20 個提醒的上限。
 
 ## 測試
 
 ```bash
-python -m pytest test_integrations_api.py test_cluster_config.py -q -p no:cacheprovider
+python -m pytest test_integrations_api.py test_mcp_account_tools.py test_cluster_config.py -q -p no:cacheprovider
 ```
 
 `test_integrations_api.py` 以假 FCM sender 驗證連結／身分不符、scope、重複與取代的行程要求、狀態轉換、提醒排程與觸發去重、事件 lease／ack／重試、取消連結後的派送停止（觸發前／觸發後租用前／評估途中／已租用、重新連結、帳號合併、App 通道持續）與舊資料表的欄位遷移，以及與 App 相同的 routeKey／stopId 演算法。

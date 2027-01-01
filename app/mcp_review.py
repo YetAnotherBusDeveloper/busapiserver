@@ -150,11 +150,21 @@ def create_review_session(
 
 
 def _revoke_demo_access(db, account_id: int) -> None:
+    from app.integrations.mcp_access import release_grants
+
     db.execute("DELETE FROM mcp_login_sessions WHERE account_id=?", (account_id,))
+    grant_ids = [
+        row[0]
+        for row in db.execute(
+            "SELECT id FROM mcp_grants WHERE account_id=? AND revoked_at IS NULL", (account_id,)
+        ).fetchall()
+    ]
+    now = int(time.time())
     db.execute(
         "UPDATE mcp_grants SET revoked_at=? WHERE account_id=? AND revoked_at IS NULL",
-        (int(time.time()), account_id),
+        (now, account_id),
     )
+    release_grants(db, grant_ids, now=now)
 
 
 def provision_review_account(settings: Settings, username: str, password: str) -> int:

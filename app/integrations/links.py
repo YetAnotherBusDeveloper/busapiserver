@@ -37,13 +37,18 @@ from app.config import Settings
 from app.db import get_connection
 
 from .common import IntegrationError, now_seconds
+from .scopes import (
+    SCOPE_DEVICES_READ,
+    SCOPE_FAVORITES_READ,
+    SCOPE_REMINDERS_WRITE,
+    SCOPE_TRIPS_WRITE,
+)
 
 DISCORD_CLIENT_ID = "discord-bot"
 
-SCOPE_FAVORITES_READ = "favorites:read"
-SCOPE_DEVICES_READ = "devices:read"
-SCOPE_TRIPS_WRITE = "trips:write"
-SCOPE_REMINDERS_WRITE = "reminders:write"
+# A Discord link is granted exactly these, as before: new scopes (trips:read,
+# reminders:read, notifications:write) exist for MCP grants and never widen an
+# existing link. The link's write scopes keep covering the list endpoints.
 DEFAULT_SCOPES: tuple[str, ...] = (
     SCOPE_FAVORITES_READ,
     SCOPE_DEVICES_READ,

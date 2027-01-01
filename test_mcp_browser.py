@@ -141,6 +141,19 @@ class MCPBrowserConsentTests(unittest.TestCase):
             len(self.server.provider.account_grants(self.server.login.account_id)), 1
         )
 
+    def test_unchecking_a_permission_grants_only_the_rest(self):
+        scopes = "favorites:read reminders:write"
+        client = self.server.register(scope=scopes)
+        response = self.server.begin(client, scope=scopes)
+        self.assertEqual(self.page.goto(response.headers["location"]).status, 200)
+        self.assertTrue(self.page.locator("input[name=scope][value='reminders:write']").is_checked())
+        self.page.locator("input[name=scope][value='reminders:write']").uncheck()
+        self.page.locator("button[value=approve]").click()
+        self.page.wait_for_url("https://client.example/callback*", timeout=5000)
+        self.assert_post("/oauth/consent")
+        grants = self.server.provider.account_grants(self.server.login.account_id)
+        self.assertEqual([grant["scopes"] for grant in grants], [["favorites:read"]])
+
     def test_deny_with_browser_generated_origin_reaches_callback(self):
         self.open_consent()
         self.page.locator("button[value=deny]").click()

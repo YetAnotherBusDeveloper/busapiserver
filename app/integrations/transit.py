@@ -102,6 +102,16 @@ def canonical_routeid(settings: Settings, routeid: str) -> str:
     return get_route_alias_index(settings).canonical(cleaned)
 
 
+def describe_route(settings: Settings, *, routeid: str) -> dict[str, Any]:
+    """Validate a route id (aliases resolved) and return its display name."""
+    canonical = canonical_routeid(settings, routeid)
+    with get_connection(settings.db_path) as connection:
+        static_route = load_route_static(connection, canonical)
+    if static_route is None:
+        raise IntegrationError(404, "route_not_found", f"Route {routeid} was not found.")
+    return {"routeid": canonical, "route_name": static_route["name"]}
+
+
 def describe_stops(
     settings: Settings, *, routeid: str, pathid: int, stopids: list[str]
 ) -> dict[str, Any]:

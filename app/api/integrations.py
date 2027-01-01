@@ -20,6 +20,7 @@ from app.integrations import devices as devices_service
 from app.integrations import events as events_service
 from app.integrations import links as links_service
 from app.integrations import reminders as reminders_service
+from app.integrations import shares as shares_service
 from app.integrations import trips as trips_service
 from app.integrations.actors import (
     require_actor,
@@ -33,6 +34,7 @@ from app.integrations.links import (
     SCOPE_REMINDERS_WRITE,
     SCOPE_TRIPS_WRITE,
 )
+from app.integrations.scopes import SCOPE_NOTIFICATIONS_WRITE
 from app.rate_limit import check_rate_limit, enforce_rate_limit, service_rate_limit_key
 
 router = APIRouter(tags=["integrations"])
@@ -444,9 +446,51 @@ def update_reminder(request: Request, reminder_id: str, body: ReminderUpdateBody
 def delete_reminder(request: Request, reminder_id: str) -> dict[str, Any]:
     actor = require_actor(request, SCOPE_REMINDERS_WRITE)
     reminders_service.delete_reminder(
-        request.app.state.settings, account_id=actor.account_id, reminder_id=reminder_id
+        request.app.state.settings, account_id=actor.account_id, reminder_id=reminder_id, actor=actor
     )
     return {"ok": True}
+
+
+# --- route shares (open a server-validated route on one of the account's devices) ---
+
+
+class RouteShareBody(_Strict):
+    device_id: str = Field(min_length=1, max_length=32)
+    routeid: str = Field(min_length=1, max_length=64)
+    pathid: int | None = Field(default=None, ge=0, le=1000)
+    stopid: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+@account_router.post("/api/v1/account/route-shares")
+def create_route_share(
+    request: Request, response: Response, body: RouteShareBody, background_tasks: BackgroundTasks
+) -> dict[str, Any]:
+    actor = require_actor(request, SCOPE_NOTIFICATIONS_WRITE)
+    _no_store(response)
+    result = shares_service.create_route_share(
+        request.app.state.settings,
+        actor=actor,
+        device_id=_device_id(body.device_id),
+        routeid=body.routeid,
+        pathid=body.pathid,
+        stopid=body.stopid,
+        enqueue=background_tasks.add_task,
+    )
+    response.status_code = 200 if result.get("duplicate") else 201
+    return result
+
+
+@account_router.get("/api/v1/account/route-shares/{share_id}")
+def get_route_share(request: Request, response: Response, share_id: str) -> dict[str, Any]:
+    actor = require_actor(request, SCOPE_NOTIFICATIONS_WRITE)
+    _no_store(response)
+    return shares_service.get_route_share(request.app.state.settings, account_id=actor.account_id, share_id=share_id)
+
+
+@account_router.post("/api/v1/account/route-shares/{share_id}/opened")
+def report_route_share_opened(request: Request, share_id: str) -> dict[str, Any]:
+    actor = require_device(request)
+    return shares_service.report_share_opened(request.app.state.settings, actor=actor, share_id=share_id)
 
 
 router.include_router(account_router)
