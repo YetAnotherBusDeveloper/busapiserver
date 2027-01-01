@@ -290,6 +290,7 @@
         </h2>
         <div class="metrics-grid" id="accountMetrics"></div>
         <div style="display: flex; flex-direction: column; gap: 12px; margin-top: 8px;">
+          <md-filled-button id="linkAppleButton" style="display: none">連結 Apple</md-filled-button>
           <md-filled-button id="linkGoogleButton">連結 Google</md-filled-button>
           <md-filled-button id="linkDiscordButton">連結 Discord</md-filled-button>
           <md-outlined-button href="/oauth/connections">管理 AI 收藏授權</md-outlined-button>
@@ -563,7 +564,7 @@
     async function handleAuthFragment(params) {
       const error = params.get("error");
       if (error) {
-        setNotice("error", "流程沒有完成", error);
+        setNotice("error", "流程沒有完成", error === "user_cancelled_authorize" ? "已取消連結 Apple。" : error);
         return;
       }
 
@@ -1083,6 +1084,7 @@
 
     function renderButtons() {
       const linkedProviders = new Set((state.account && state.account.identities || []).map((identity) => identity.provider));
+      const linkAppleButton = document.getElementById("linkAppleButton");
       const linkGoogleButton = document.getElementById("linkGoogleButton");
       const linkDiscordButton = document.getElementById("linkDiscordButton");
       const refreshButton = document.getElementById("refreshButton");
@@ -1090,6 +1092,8 @@
       const logoutAllButton = document.getElementById("logoutAllButton");
       const deleteAccountButton = document.getElementById("deleteAccountButton");
 
+      linkAppleButton.disabled = state.busy || linkedProviders.has("apple");
+      linkAppleButton.textContent = linkedProviders.has("apple") ? "Apple 已連結" : "連結 Apple";
       linkGoogleButton.disabled = state.busy || linkedProviders.has("google");
       linkDiscordButton.disabled = state.busy || linkedProviders.has("discord");
       refreshButton.disabled = state.busy;
@@ -1121,6 +1125,11 @@
     }
 
     document.getElementById("refreshButton").addEventListener("click", refreshData);
+    document.getElementById("linkAppleButton").addEventListener("click", () => startLink("apple"));
+    fetch("/api/v1/auth/apple-web-config")
+      .then(response => response.ok && response.json())
+      .then(config => { if (config.enabled) document.getElementById("linkAppleButton").style.display = ""; })
+      .catch(() => {});
     document.getElementById("linkGoogleButton").addEventListener("click", () => startLink("google"));
     document.getElementById("linkDiscordButton").addEventListener("click", () => startLink("discord"));
     document.getElementById("logoutButton").addEventListener("click", logoutCurrentDevice);

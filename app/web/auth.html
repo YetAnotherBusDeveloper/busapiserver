@@ -131,6 +131,17 @@
       --md-filled-button-label-text-weight: 500;
     }
 
+    .button-apple {
+      --md-filled-button-container-color: #fff;
+      --md-filled-button-label-text-color: #000;
+      --md-filled-button-hover-state-layer-color: #000;
+    }
+
+    #loginError:not(:empty) {
+      color: var(--md-sys-color-error);
+      margin-bottom: 16px;
+    }
+
     .button-google {
       --md-filled-button-container-color: #e54235;
       --md-filled-button-label-text-color: #ffffff;
@@ -186,8 +197,16 @@
       </div>
 
       <div id="sessionNote"></div>
+      <p id="loginError" role="alert"></p>
 
       <div class="buttons-container">
+        <md-filled-button class="button-apple" id="appleLogin" style="display: none">
+          <svg slot="icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="currentColor">
+            <path d="M17.1 1c.1 1.4-.5 2.7-1.3 3.6-.9 1-2.3 1.8-3.6 1.7-.2-1.3.5-2.8 1.3-3.6.9-1 2.4-1.7 3.6-1.7ZM21 8.4c-3.8 2.2-3.1 7.6.8 9.1-.6 1.6-1.5 3.1-2.6 4.4-1 1.1-1.9 1.6-3.5 1-2.4-1-3.4-1-5.8 0-1.4.6-2.5.2-3.5-1C2.8 17.8.5 10.2 5.7 7.3c2.3-1.3 4.2-.5 6.4.3 1.3.5 3.5-1.5 6.2-1 1.1.2 2 .8 2.7 1.8Z"/>
+          </svg>
+          使用 Apple 登入
+        </md-filled-button>
+
         <md-filled-button class="button-google" id="googleLogin" href="#">
           <svg slot="icon" viewBox="0 0 24 24" width="18" height="18">
             <path fill="currentColor" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
@@ -263,11 +282,21 @@
         return;
       }
       note.style.display = "block";
-      note.innerHTML = [
-        `<strong>目前已登入 ${session.display_name || "這個帳號"}</strong>`,
-        `<span>上次登入方式：${session.provider || "unknown"}，你也可以直接去 <a class="muted-link" href="/account">帳戶頁</a> 管理連結與裝置。</span>`,
-      ].join("");
+      note.innerHTML = '<strong></strong>上次登入方式：<span></span>，你也可以直接去 <a class="muted-link" href="/account">帳戶頁</a> 管理連結與裝置。';
+      note.querySelector("strong").textContent = `目前已登入 ${session.displayName || "這個帳號"}`;
+      note.querySelector("span").textContent = session.provider || "unknown";
     }
+
+    const appleLogin = document.getElementById("appleLogin");
+    if ((new URLSearchParams(location.search).get("platform") || "web") === "web") {
+      fetch("/api/v1/auth/apple-web-config")
+        .then(response => response.ok && response.json())
+        .then(config => { if (config.enabled) appleLogin.style.display = ""; })
+        .catch(() => {}); // Other providers still work on older servers.
+    }
+    appleLogin.addEventListener("click", () => {
+      window.location.href = buildStartUrl("apple");
+    });
 
     // Material 3 button click navigation fallback for components inside anchor-like behavior
     document.getElementById("googleLogin").addEventListener("click", () => {
@@ -290,6 +319,14 @@
       history.replaceState(null, "", window.location.pathname + window.location.search);
     })();
 
+    const loginError = new URLSearchParams(location.hash.slice(1)).get("error");
+    if (loginError) {
+      document.getElementById("loginError").textContent =
+        loginError === "user_cancelled_authorize" ? "已取消使用 Apple 登入。" :
+        loginError === "apple_browser_mismatch" ? "請在同一個瀏覽器完成登入，並允許使用 Cookie。" :
+        "登入失敗，請再試一次。";
+      history.replaceState(null, "", location.pathname + location.search);
+    }
     renderSessionNote();
   </script>
 </body>

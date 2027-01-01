@@ -603,6 +603,10 @@ class ProviderCheckMigrationTests(unittest.TestCase):
                     VALUES ('google', 'g', 1, 0, 0)
                     """
                 )
+                connection.execute(
+                    "INSERT INTO auth_oauth_states VALUES ('s','google','web','/account','d',0,100,NULL)"
+                )
+                connection.execute("INSERT INTO auth_link_state_contexts VALUES ('s',1,0,100)")
                 connection.commit()
 
             init_app_db(app_db)
@@ -632,6 +636,18 @@ class ProviderCheckMigrationTests(unittest.TestCase):
                 }
                 self.assertIn("idx_account_oauth_identities_account", indexes)
                 self.assertIn("idx_auth_pending_account_merges_target", indexes)
+                self.assertIn("idx_auth_oauth_states_expires_at", indexes)
+                self.assertEqual(connection.execute(
+                    "SELECT target_account_id FROM auth_link_state_contexts WHERE state_hash='s'"
+                ).fetchone()[0], 1)
+                connection.execute(
+                    "INSERT INTO auth_oauth_states VALUES ('a','apple','web','/auth','d',0,100,NULL)"
+                )
+                connection.execute("DELETE FROM auth_oauth_states WHERE state_hash='s'")
+                self.assertEqual(connection.execute(
+                    "SELECT count(*) FROM auth_link_state_contexts"
+                ).fetchone()[0], 0)
+                self.assertEqual(connection.execute("PRAGMA foreign_key_check").fetchall(), [])
                 # Foreign keys still cascade from accounts.
                 connection.execute("DELETE FROM accounts WHERE id = 1")
                 remaining = connection.execute(

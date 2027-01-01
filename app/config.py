@@ -190,9 +190,10 @@ class Settings:
     google_native_oauth_client_ids: tuple[str, ...]
     app_public_base_url: str = "https://busapp.avianjay.sbs"
     # Sign in with Apple. The client ids are the iOS bundle ids an identity
-    # token may be issued for. Code exchange, revocation and APNs share the
-    # same team/key pair; verifying sign-in itself works without it.
+    # token may be issued for. Web uses a separate Services ID and requires
+    # code exchange. Native identity verification alone needs no private key.
     apple_sign_in_client_ids: tuple[str, ...] = ("tw.avianjay.taiwanbus.flutter",)
+    apple_sign_in_services_id: str | None = None
     apple_team_id: str | None = None
     apple_sign_in_key_id: str | None = None
     apple_sign_in_private_key: str | None = None
@@ -359,6 +360,7 @@ class Settings:
                 os.getenv("APPLE_SIGN_IN_CLIENT_IDS"),
                 ("tw.avianjay.taiwanbus.flutter",),
             ),
+            apple_sign_in_services_id=os.getenv("APPLE_SIGN_IN_SERVICES_ID", "").strip() or None,
             apple_team_id=os.getenv("APPLE_TEAM_ID", "").strip() or None,
             apple_sign_in_key_id=os.getenv("APPLE_SIGN_IN_KEY_ID", "").strip() or None,
             apple_sign_in_private_key=_load_apple_private_key(),

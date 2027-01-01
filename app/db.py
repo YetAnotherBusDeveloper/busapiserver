@@ -314,7 +314,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_account_device_tokens_active_device
 CREATE TABLE IF NOT EXISTS auth_oauth_states (
     state_hash   TEXT PRIMARY KEY,
     provider     TEXT NOT NULL
-                 CHECK (provider IN ('discord', 'google')),
+                 CHECK (provider IN ('discord', 'google', 'apple')),
     platform     TEXT NOT NULL
                  CHECK (platform IN ('web', 'app')),
     redirect_uri TEXT NOT NULL,
@@ -916,8 +916,9 @@ def migrate_app_tables_from_main(main_db_path: str | Path, app_db_path: str | Pa
 
 
 # Tables whose provider CHECK constraint must allow every sign-in provider.
-# auth_oauth_states is left alone: Sign in with Apple has no browser flow.
-_PROVIDER_CHECKED_TABLES = ("account_oauth_identities", "auth_pending_account_merges")
+_PROVIDER_CHECKED_TABLES = (
+    "account_oauth_identities", "auth_pending_account_merges", "auth_oauth_states",
+)
 
 
 def _app_schema_create_table_sql(table: str) -> str:
@@ -948,8 +949,8 @@ def _migrate_oauth_provider_checks(connection: sqlite3.Connection) -> None:
 
     SQLite cannot alter a CHECK constraint, so the old tables are copied into
     ones built from the current schema (SQLite's documented 12-step table
-    rebuild). Nothing references these tables by foreign key except
-    account_apple_tokens, which resolves to the rebuilt table by name.
+    rebuild). Foreign keys in account_apple_tokens and auth_link_state_contexts
+    resolve to the rebuilt tables by name.
     """
     if not _stale_provider_check_tables(connection):
         return

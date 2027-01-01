@@ -110,7 +110,11 @@
         history.replaceState(null, "", window.location.pathname + window.location.search);
       }
 
-      if (token && !error) {
+      if (error) {
+        window.location.replace(`/auth#error=${encodeURIComponent(error)}`);
+        return;
+      }
+      if (token) {
         const session = {
           token,
           accountId: params.get("account_id") || "",

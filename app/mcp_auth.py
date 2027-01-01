@@ -33,6 +33,8 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse
 
+from app import apple_auth
+from app.api.auth import bind_apple_browser
 from app.auth_service import (
     authenticate_token,
     build_authorization_url,
@@ -605,6 +607,13 @@ def verify_csrf(provider, request, form):
         raise HTTPException(403, "Invalid consent form. Reload the page and try again.")
 
 
+def _login_providers(settings):
+    providers = {"google": "Google", "discord": "Discord"}
+    if apple_auth.web_configured(settings):
+        providers["apple"] = "Apple"
+    return providers
+
+
 async def consent_page(provider, request):
     pending_id = request.query_params.get("request_id", "")
     pending = provider.pending(pending_id)
@@ -622,7 +631,7 @@ async def consent_page(provider, request):
     body += "<p>授權範圍：讀取已同步的收藏。有效期間最長 90 天，可隨時撤銷。</p>"
     if principal is None:
         body += "<p>請先登入存有收藏的 YABus 帳號。</p>"
-        for provider_name, label in (("google", "Google"), ("discord", "Discord")):
+        for provider_name, label in _login_providers(provider.settings).items():
             body += f"<a class='button' href='/oauth/login/{provider_name}?{urlencode({'request_id': pending_id})}'>使用 {label} 登入</a>"
         body += review_link
     else:
@@ -647,8 +656,8 @@ async def consent_page(provider, request):
         body += f"<input type='hidden' name='csrf' value='{csrf}'><button name='decision' value='approve'>允許讀取收藏</button>"
         body += "<button class='secondary' name='decision' value='deny'>取消</button></form>"
         body += "<p>切換帳號： "
-        for name in ("google", "discord"):
-            body += f"<a href='/oauth/login/{name}?{urlencode({'request_id': pending_id})}'>{name.title()}</a> "
+        for name, label in _login_providers(provider.settings).items():
+            body += f"<a href='/oauth/login/{name}?{urlencode({'request_id': pending_id})}'>{label}</a> "
         body += "</p>"
         body += review_link
         response = page(
@@ -757,7 +766,7 @@ async def consent_submit(provider, request):
 
 async def login_start(provider, request):
     auth_provider = request.path_params["provider"]
-    if auth_provider not in {"google", "discord"}:
+    if auth_provider not in _login_providers(provider.settings):
         raise HTTPException(404)
     pending_id = request.query_params.get("request_id", "")
     provider.pending(pending_id)
@@ -782,7 +791,14 @@ async def login_start(provider, request):
         build_authorization_url(provider.settings, provider=auth_provider, state=state),
         status_code=302,
     )
-    cookie(response, request, BROWSER_COOKIE, binding, path="/api/v1/auth")
+    if auth_provider == "apple":
+        bind_apple_browser(response, state, provider.settings.auth_state_ttl_seconds)
+        response.set_cookie(
+            BROWSER_COOKIE, binding, path="/api/v1/auth", max_age=600,
+            secure=True, httponly=True, samesite="none",
+        )
+    else:
+        cookie(response, request, BROWSER_COOKIE, binding, path="/api/v1/auth")
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response

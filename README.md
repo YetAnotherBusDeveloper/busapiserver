@@ -14,7 +14,7 @@ YetAnotherBusApp（YABus）的後端 API 伺服器
 
 Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX 運輸資料流通服務](https://tdx.transportdata.tw/) 作為主要資料來源，並以 SQLite 儲存靜態路線資料與應用程式資料。它是 [YetAnotherBusApp（YABus）](https://github.com/AvianJay/yetanotherbusapp) App 的官方後端，同時也可獨立部署作為公開的交通資訊 API。
 
-除了公車動態，伺服器也整合了捷運、台鐵／高鐵、YouBike 等資料，並提供帳號系統（Discord / Google OAuth）、雲端收藏同步、推播通知、公告與意見回饋管理等完整功能。
+除了公車動態，伺服器也整合了捷運、台鐵／高鐵、YouBike 等資料，並提供帳號系統（Discord / Google / Apple）、雲端收藏同步、推播通知、公告與意見回饋管理等完整功能。
 
 ## 功能特色
 
@@ -46,7 +46,7 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 
 ### 帳號系統
 
-- 僅支援 Discord / Google OAuth，無帳號密碼登入
+- 支援 Discord、Google 與 Apple，無帳號密碼登入
 - 以裝置為單位核發登入權杖，可管理已登入裝置並個別登出
 - 支援將 Discord 與 Google 連結到同一個帳號
 
@@ -76,7 +76,7 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 - **框架**：FastAPI、Uvicorn
 - **資料庫**：SQLite（靜態路線資料庫、應用程式資料庫各自獨立）
 - **主要資料來源**：[TDX 運輸資料流通服務](https://tdx.transportdata.tw/)、新北市政府開放資料（公車即時到站的輔助資料來源）、台中市 eBus GraphQL（台中即時到站備援）
-- **身份驗證**：Discord OAuth2、Google OAuth2 / Google Sign-In（含原生 Android／iOS）
+- **身份驗證**：Discord OAuth2、Google OAuth2 / Google Sign-In（含原生 Android／iOS）、Sign in with Apple（網頁／原生 iOS）
 - **推播**：Apple Push Notification service（APNs）、Firebase Cloud Messaging（FCM）
 - **其他**：Cloudflare Tunnel（選用，供無公開 IP 的部署環境使用）
 
@@ -439,6 +439,7 @@ FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣�
 | `GOOGLE_OAUTH_CLIENT_SECRET` | Google OAuth Web Client Secret | — |
 | `GOOGLE_NATIVE_OAUTH_CLIENT_IDS` | 逗號分隔，Android／iOS 原生 Google Sign-In 允許的 ID token `aud` | *(空)* |
 | `APPLE_SIGN_IN_CLIENT_IDS` | 逗號分隔，Sign in with Apple 允許的 identity token `aud`（App 的 Bundle ID） | `tw.avianjay.taiwanbus.flutter` |
+| `APPLE_SIGN_IN_SERVICES_ID` | 網頁版專用的 Apple Services ID，不是原生 Bundle ID | *(未設定時不顯示網頁版 Apple 登入)* |
 | `APPLE_TEAM_ID` | Apple Developer Team ID | *(未設定)* |
 | `APPLE_SIGN_IN_KEY_ID` | Sign in with Apple 金鑰（.p8）的 Key ID | *(未設定)* |
 | `APPLE_SIGN_IN_PRIVATE_KEY` | .p8 金鑰內容（單行時可用 `\n` 表示換行） | *(未設定)* |
@@ -698,6 +699,9 @@ FastAPI 在每個節點用 Jinja2 渲染本機靜態資料。頁面包含至少�
 | --- | --- | --- |
 | GET | `/api/v1/auth/discord-start` | 開始 Discord OAuth 流程 |
 | GET | `/api/v1/auth/google-start` | 開始 Google OAuth 流程 |
+| GET | `/api/v1/auth/apple-web-config` | 是否已啟用網頁版 Apple 登入（僅回傳 `enabled`） |
+| GET | `/api/v1/auth/apple-start` | 開始網頁版 Apple 登入 |
+| POST | `/api/v1/auth/apple-callback` | Apple 授權回呼（`form_post`） |
 | GET | `/api/v1/auth/discord-callback` | Discord OAuth callback |
 | GET | `/api/v1/auth/google-callback` | Google OAuth callback |
 | POST | `/api/v1/auth/google-native` | 原生 Android／iOS Google Sign-In（驗證 ID token） |
@@ -705,6 +709,7 @@ FastAPI 在每個節點用 Jinja2 渲染本機靜態資料。頁面包含至少�
 | GET | `/api/v1/auth/devices` | 列出目前帳號已登入的裝置 |
 | POST | `/api/v1/auth/link/discord-start` | 將 Discord 連結到目前帳號 |
 | POST | `/api/v1/auth/link/google-start` | 將 Google 連結到目前帳號 |
+| POST | `/api/v1/auth/link/apple-start` | 網頁版將 Apple 連結到目前帳號（需 Bearer token） |
 | GET | `/api/v1/auth/link/pending` | 查詢待確認的連結請求 |
 | POST | `/api/v1/auth/link/confirm` | 確認帳號連結 |
 | POST | `/api/v1/auth/logout` | 登出目前裝置 |
@@ -920,7 +925,7 @@ curl http://127.0.0.1:8000/api/v1/routes/TXG300/eta-accuracy
 
 ## 身份驗證與 OAuth 設定
 
-此服務僅支援 OAuth 登入（Discord / Google），沒有帳號密碼登入機制。
+此服務支援 Discord、Google 與 Apple 登入，沒有帳號密碼登入機制。
 
 ### Discord OAuth App
 
@@ -982,9 +987,20 @@ Android／iOS 的 OAuth client 不需要設定 Authorized redirect URI。Android
 
 ### Sign in with Apple
 
+**網頁版**（`/auth`、`/account`、Flutter Web、MCP 授權頁）：
+
+1. 在 Apple Developer 的 Identifiers 新增或選擇 **Services ID**，啟用 Sign in with Apple，關聯現有 iOS App 的 Primary App ID，讓同一個 Apple 帳號沿用既有身分。
+2. 在 Website URLs 註冊 `bus.avianjay.sbs` 和 `busapp.avianjay.sbs`，Return URL 填入 `https://bus.avianjay.sbs/api/v1/auth/apple-callback`。自架時改用 `AUTH_PUBLIC_BASE_URL` 的 HTTPS 網域；開始登入及接收回呼必須使用同一主機。這不是下方的通知端點，也不是 Flutter 的最終返回頁。
+3. 後端設定 `APPLE_SIGN_IN_SERVICES_ID`、`APPLE_TEAM_ID`、`APPLE_SIGN_IN_KEY_ID` 及 `.p8` 金鑰。Services ID 不要加入原生 `APPLE_SIGN_IN_CLIENT_IDS`。Flutter Web 另需在 `CORS_ORIGINS` 明列 `https://busapp.avianjay.sbs`，只有 Apple 連結起點允許此來源攜帶 Cookie。
+4. 更新依賴並先部署後端；啟動時自動升級舊的 OAuth state 資料表。確認 `GET /api/v1/auth/apple-web-config` 回傳 `{"enabled":true}`，再部署 Flutter Web。此旗標只檢查設定是否齊全，不代表 Apple 已接受網域或金鑰。請分別在帳號頁與 Flutter Web 完成實際登入測試。
+
+Apple 透過跨站表單 POST 回傳授權碼，代理須保留 `Cookie`／`Set-Cookie`、允許此路徑接收表單，且不要記錄表單內容。伺服器核對瀏覽器、一次性 state，換取並驗證符合 Services ID 與 nonce 的 ID token，再以 303 回到原頁面。
+
+**原生 iOS**：
+
 App Store 版的 iOS App 提供 Sign in with Apple。App 以原生介面取得 identity token 後呼叫 `POST /api/v1/auth/apple-native`（登入）或 `POST /api/v1/auth/link/apple`（連結到目前帳號），伺服器以 Apple 公鑰驗證 token 與 nonce。
 
-只驗證登入不需要金鑰。若設定了 `APPLE_TEAM_ID`、`APPLE_SIGN_IN_KEY_ID` 與 .p8 金鑰，伺服器會用授權碼換取 refresh token，並在帳號刪除時向 Apple 撤銷，符合 App Store 審查指南 5.1.1(v)。.p8 金鑰絕對不能放進 repo。
+只驗證原生登入不需要金鑰。若設定了 `APPLE_TEAM_ID`、`APPLE_SIGN_IN_KEY_ID` 與 .p8 金鑰，伺服器會用授權碼換取 refresh token，並在帳號刪除時向 Apple 撤銷。金鑰絕對不能放進 repo。
 
 在 Apple Developer 的 App ID → Sign in with Apple → Configure，將 Server-to-Server Notification Endpoint 設為：
 
@@ -1159,7 +1175,7 @@ App 的「設定」中有一個帳號頁面，可用來：
 ```text
 使用 Discord 登入
 使用 Google 登入
-使用 Apple 登入（App Store 版 iOS）
+使用 Apple 登入（網頁版及 App Store 版 iOS）
 將 Discord、Google 或 Apple 連結到目前的裝置帳號
 重新整理已連結的登入方式狀態
 只登出目前這台裝置
@@ -1209,5 +1225,5 @@ python -m pytest --ignore=test_tdx_metro.py --ignore=test_tdx_tra_station_of_lin
 - TDX 運輸資料流通服務
 - 新北市政府資料開放平台
 - FastAPI
-- Discord、Google（OAuth 提供者）
+- Discord、Google、Apple（OAuth 提供者）
 - Apple Push Notification service、Firebase Cloud Messaging

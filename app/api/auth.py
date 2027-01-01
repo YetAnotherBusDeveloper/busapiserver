@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import hmac
+import json
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
+from app import apple_auth
 from app.auth_service import (
     AuthError,
     AuthFlowResult,
@@ -22,7 +25,6 @@ from app.auth_service import (
     complete_oauth_flow,
     confirm_account_merge,
     create_oauth_state,
-    create_link_oauth_state_context,
     consume_oauth_state,
     default_redirect_uri,
     delete_account,
@@ -43,6 +45,16 @@ from app.rate_limit import enforce_rate_limit, get_request_principal
 
 router = APIRouter(tags=["auth"], dependencies=[Depends(enforce_rate_limit)])
 WEB_ROOT = Path(__file__).resolve().parents[1] / "web"
+APPLE_BROWSER_COOKIE = "__Host-yabus_apple_state"
+
+
+def bind_apple_browser(response: Response, state: str, ttl: int) -> None:
+    # Apple posts from another site; Lax cookies do not accompany form_post.
+    response.set_cookie(
+        APPLE_BROWSER_COOKIE, state, max_age=ttl, secure=True, httponly=True, samesite="none",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
 
 
 class GoogleNativeLoginRequest(BaseModel):
@@ -109,6 +121,23 @@ def start_discord_login(
         platform=platform,
         redirect=redirect,
         device_key=device_key,
+    )
+
+
+@router.get("/api/v1/auth/apple-web-config")
+def apple_web_config(request: Request) -> dict[str, bool]:
+    return {"enabled": apple_auth.web_configured(request.app.state.settings)}
+
+
+@router.get("/api/v1/auth/apple-start")
+def start_apple_login(
+    request: Request,
+    device_key: str = Query(...),
+    platform: str = Query(default="web"),
+    redirect: str = Query(default=""),
+) -> RedirectResponse:
+    return _start_oauth_login(
+        request, provider="apple", platform=platform, redirect=redirect, device_key=device_key
     )
 
 
@@ -183,6 +212,67 @@ def apple_native_login(request: Request, payload: AppleNativeLoginRequest) -> di
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     return _login_result_payload(result)
+
+
+def _apple_display_name(user: str) -> str | None:
+    # This optional, first-authorization-only field is not proof of identity.
+    try:
+        profile = json.loads(user) if user else None
+    except (ValueError, RecursionError):
+        return None
+    name = profile.get("name") if isinstance(profile, dict) else None
+    if not isinstance(name, dict):
+        return None
+    given, family = name.get("firstName"), name.get("lastName")
+    given = given.strip() if isinstance(given, str) else ""
+    family = family.strip() if isinstance(family, str) else ""
+    family_first = any("\u4e00" <= c <= "\u9fff" for c in family + given)
+    full = family + given if family_first else f"{given} {family}"
+    return full.encode("utf-8", errors="ignore").decode().strip()[:200] or None
+
+
+@router.post("/api/v1/auth/apple-callback")
+def apple_callback(
+    request: Request,
+    code: str = Form(default="", max_length=2048),
+    state: str = Form(default="", max_length=128),
+    error: str = Form(default="", max_length=256),
+    user: str = Form(default="", max_length=8192),
+) -> RedirectResponse:
+    binding = request.cookies.get(APPLE_BROWSER_COOKIE, "")
+    if not state or not hmac.compare_digest(binding.encode(), state.encode()):
+        return RedirectResponse(
+            "/auth#error=apple_browser_mismatch", status_code=303, headers={"Cache-Control": "no-store"}
+        )
+    failure = ""
+    if error or not code.strip():
+        failure = (
+            "user_cancelled_authorize" if error == "user_cancelled_authorize" else "apple_sign_in_failed"
+        )
+    response = _oauth_callback(
+        request, provider="apple", code=code, state=state, error=failure,
+        user_agent=request.headers.get("user-agent"), apple_display_name=_apple_display_name(user),
+    )
+    # Never resubmit Apple's POST to the account page or web app.
+    response.status_code = 303
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.delete_cookie(APPLE_BROWSER_COOKIE, secure=True, httponly=True, samesite="none")
+    return response
+
+
+@router.post("/api/v1/auth/link/apple-start")
+def start_apple_link(
+    request: Request, payload: OAuthLinkStartRequest, response: Response
+) -> dict[str, str]:
+    # Credentialed Flutter Web requests must link the bearer account, never
+    # an unrelated session that happens to be open on the API hostname.
+    scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not bearer.strip():
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    return _start_oauth_link(
+        request, provider="apple", platform=payload.platform, redirect=payload.redirect, response=response
+    )
 
 
 @router.post("/api/v1/auth/link/apple")
@@ -367,7 +457,10 @@ def _start_oauth_login(
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
-    return RedirectResponse(authorization_url, status_code=302)
+    response = RedirectResponse(authorization_url, status_code=302)
+    if auth_provider == "apple":
+        bind_apple_browser(response, state, settings.auth_state_ttl_seconds)
+    return response
 
 
 def _start_oauth_link(
@@ -376,6 +469,7 @@ def _start_oauth_link(
     provider: str,
     platform: str,
     redirect: str,
+    response: Response | None = None,
 ) -> dict[str, str]:
     principal = get_request_principal(request)
     if principal is None:
@@ -396,10 +490,6 @@ def _start_oauth_link(
             platform=auth_platform,
             redirect_uri=redirect_uri,
             device_key=get_device_key(settings, principal.device_id),
-        )
-        create_link_oauth_state_context(
-            settings,
-            state=state,
             target_account_id=principal.account_id,
         )
         authorization_url = build_authorization_url(
@@ -410,6 +500,9 @@ def _start_oauth_link(
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+    if auth_provider == "apple":
+        assert response is not None
+        bind_apple_browser(response, state, settings.auth_state_ttl_seconds)
     return {"authorization_url": authorization_url}
 
 
@@ -421,10 +514,13 @@ def _oauth_callback(
     state: str,
     error: str,
     user_agent: str | None = None,
+    apple_display_name: str | None = None,
 ) -> RedirectResponse:
     auth_provider = validate_provider(provider)
-    fallback_redirect = default_redirect_uri("web")
     settings = request.app.state.settings
+    fallback_redirect = (
+        f"{settings.auth_public_base_url}/auth" if provider == "apple" else default_redirect_uri("web")
+    )
     if error:
         redirect_uri = fallback_redirect
         if state:
@@ -453,6 +549,7 @@ def _oauth_callback(
             code=code,
             state=state,
             user_agent=user_agent,
+            apple_display_name=apple_display_name,
         )
     except AuthError as exc:
         return RedirectResponse(
