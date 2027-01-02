@@ -23,7 +23,6 @@ control-plane/.wrangler/
 control-plane/worker-configuration.d.ts
 .dev.vars*
 .env.*
-!*.env.example
 deployment/releases/
 deployment/state/
 deployment/current

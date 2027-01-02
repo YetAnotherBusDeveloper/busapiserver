@@ -137,7 +137,13 @@ def unpack(path, target):
                 )
                 and (
                     name.startswith("app/")
-                    or name in ("deployment/runtime.lock", "deployment/compat.json")
+                    or name
+                    in (
+                        "deployment/runtime.lock",
+                        "deployment/compat.json",
+                        "PRIVACY.md",
+                        "TERMS.md",
+                    )
                 ),
                 "staging",
             )

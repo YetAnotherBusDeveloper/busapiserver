@@ -1,6 +1,8 @@
 import hashlib
 import io
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import time
 import uuid
@@ -85,7 +87,7 @@ def test_crash_after_atomic_activation_reverts_exactly_once(active):
     active.handle(cmd())
     assert active.data["pending"] and active.data["current"] == NEW
     restarted = agent.Agent(active.root, "cx", "primary", active.key)
-    with patch.object(restarted, "start") as start:
+    with patch.object(restarted, "start") as start, patch.object(restarted, "drain"):
         restarted.recover()
         start.assert_called_once()
         assert restarted.data["current"] == OLD and restarted.data["pending"] is None
@@ -195,3 +197,57 @@ def test_supervisor_withholds_trial_even_when_ready(tmp_path):
     ]:
         path.write_bytes(release.canonical(dict(current=current, pending=pending)))
         assert Supervisor._trial_exposable(supervisor) is can_serve
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="Linux launcher process control"
+)
+def test_supervisor_and_children_fence_recovery_after_launcher_sigkill(tmp_path):
+    # The simulated launcher dies without a finally block, exactly as it would
+    # under a Panel crash. Do not accept the fence until both descendants exit.
+    launcher = """
+import os,sys,subprocess,time
+from deployment.launcher.agent import tree_fence,bind_parent
+from pathlib import Path
+parent=os.getpid()
+with tree_fence(Path(sys.argv[1])) as fd:
+    subprocess.Popen([sys.executable,'-c',sys.argv[2],sys.argv[1],sys.argv[3]],
+        env=dict(os.environ,YABUS_TREE_FD=str(fd)),pass_fds=(fd,),preexec_fn=lambda:bind_parent(parent))
+time.sleep(20)
+"""
+    supervisor = """
+import os,sys,threading,time
+from app.supervisor import ManagedProcess
+child=ManagedProcess('test',threading.Event())
+child.start([sys.executable,'-c',sys.argv[2],sys.argv[1]],dict(os.environ))
+time.sleep(15)
+"""
+    api = """
+import sys,signal,time
+from pathlib import Path
+root=Path(sys.argv[1])
+def drain(*args):
+    time.sleep(.5)
+    (root/'drained').touch()
+    sys.exit(0)
+signal.signal(signal.SIGTERM,drain)
+(root/'started').touch()
+time.sleep(12)
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", launcher, str(tmp_path), supervisor, api],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        until = time.monotonic() + 7
+        while not (tmp_path / "started").exists():
+            assert time.monotonic() < until
+            time.sleep(0.05)
+    finally:
+        proc.kill()
+        proc.wait(timeout=3)
+    with pytest.raises(release.Blocked), agent.tree_fence(tmp_path, timeout=0):
+        pass
+    with agent.tree_fence(tmp_path, timeout=5):
+        assert (tmp_path / "drained").is_file()

@@ -59,7 +59,7 @@ Panel 使用受限 Client 帳號，只開本機資源讀取、`control.start/sto
 ## 首次移轉 / 維護時段
 
 1. 在隔離環境驗證 Linux x86_64、Python 3.13 + venv/ensurepip、glibc、PyPI HTTPS、Panel TTL/grace、SIGTERM、容器持久化、已驗證的 `cloudflared` binary（`CLOUDFLARED_PATH` 絕對路徑）與磁碟配額。停用 egg 的 auto-update、git pull、自動安裝及另一個 watchdog；Launcher 必須為前景 PID，不可額外起 uvicorn。Launcher 只依賴標準庫。managed 版停用內建 pycloudflared，避免可變的 git 依賴；只用現有 supervisor。
-2. 在可信任乾淨 checkout 取已合併並通過 CI 的 `main` SHA，離線產生 `git archive --format=tar.gz --output=bootstrap.gz <FULL_SHA> app deployment/compat.json deployment/runtime.lock`，以 `sha256sum bootstrap.gz` 或 PowerShell `Get-FileHash` 確認完整性；從同一 SHA 上傳 `deployment/launcher/{agent,release}.py` 與 `deployment/bootstrap.gz`。不得使用 GitHub 自動 source zip 或未追蹤檔案。Launcher 更新也需要獨立維護時段，滾動包不能替換它。
+2. 在可信任乾淨 checkout 取已合併並通過 CI 的 `main` SHA，離線產生 `git archive --format=tar.gz --output=bootstrap.gz <FULL_SHA> app TERMS.md PRIVACY.md deployment/compat.json deployment/runtime.lock`，以 `sha256sum bootstrap.gz` 或 PowerShell `Get-FileHash` 確認完整性；從同一 SHA 上傳 `deployment/launcher/{agent,release}.py` 與 `deployment/bootstrap.gz`。不得使用 GitHub 自動 source zip 或未追蹤檔案。Launcher 更新也需要獨立維護時段，滾動包不能替換它。
 3. 先盤點每個實際 DB、路徑、角色、static 同步和設定，保留原程式與啟動命令。先 replica、最後 primary；兩端版本無法並存就改為維護時段。先備份並驗證 SQLite（`sqlite3.Connection.backup`／SQLite `.backup`，不是熱複製主檔）及整個持久化目錄，保留離機可回復副本。先停舊 supervisor，確認 connector、API、scheduler、寫入者全停，再以 Panel 檔管在**同一持久卷**移動完整資料集、相關 WAL/SHM/guard 等至下列路徑，不得遺漏隱藏檔、OAuth/推播檔、原本自訂路徑或把 primary app.db 配給 replica。
 
 ```text
@@ -86,9 +86,9 @@ python3.13 deployment/launcher/agent.py --node <NH_ID> --role <NH_ROLE> --bootst
 ## 平時操作
 
 - 先在 Overview 核對 primary、各節點檢查時間與 SHA。Nodes 管理設定、啟停、開啟 Panel、依節點檢視歷史。部署中心先跑 Dry Run（只核對 Panel、健康、來源、角色、同步與相容性；不寫節點，也不保證磁碟、套件下載或備份成功）。選全部或子集、`main`、完整 40 碼小寫 SHA、或已發行 tag；Release 解析至 SHA，必須在 main 歷史中。檢查確認視窗再送出。若只更新 primary，需先手動驗證 canary。全叢集無備援不應安排無中斷更新。
-- Runner 用受保護的工作流 SHA 進行 `git merge-base --is-ancestor`，從 Git object 打包 `app`、compat、lock，不執行目標版本的 Actions／腳本。MAC 綁定節點、角色、部署 ID、遞增 serial、120 秒時戳與 SHA-256。Launcher 排他鎖、拒重播、白名單解包、hash 驗證、隔離 venv 安裝 `--only-binary --require-hashes`，全部 staging 成功後才逐台撤流。`deployment/runtime.in` 與普通 requirements（去掉僅供 embedded tunnel 的 git 依賴）保持一致，調整後在 repo 根目錄用 `uv pip compile deployment/runtime.in --no-header --only-binary :all: --generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28 -o deployment/runtime.lock` 更新，審核後執行 Linux smoke。
+- Runner 用受保護的工作流 SHA 進行 `git merge-base --is-ancestor`，從 Git object 打包 `app`、`TERMS.md`、`PRIVACY.md`、compat、lock，不執行目標版本的 Actions／腳本。MAC 綁定節點、角色、部署 ID、遞增 serial、120 秒時戳與 SHA-256。Launcher 以 parent-death SIGTERM 加上 supervisor、API、connector 共同繼承的核心檔案鎖隔開前後兩棵程序樹（90 秒內未清空即拒絕啟動），另有 launcher 排他鎖、拒重播、白名單解包、hash 驗證、隔離 venv 安裝 `--only-binary --require-hashes`，全部 staging 成功後才逐台撤流。`deployment/runtime.in` 與普通 requirements（去掉僅供 embedded tunnel 的 git 依賴）保持一致，調整後在 repo 根目錄用 `uv pip compile deployment/runtime.in --no-header --only-binary :all: --generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28 -o deployment/runtime.lock` 更新，審核後執行 Linux smoke。
 - 變更前檢查備份容量（所有 shared DB + WAL 的 115% 加安裝 1 GiB 餘量；另核對 Panel 配額）。每台獨立 SIGTERM supervisor，等 `stopped` 且 connector 與 API 都結束，對各 SQLite Online Backup、`quick_check`、完成標記。active 指標、pending、previous、good、serial 在**同一個** `active.json` fsync + rename，不依賴 symlink。新候選先不加入 tunnel，Actions 檢查所有節點與專用端點，允許 expose 後再驗 connector 和叢集，確認才更新 LKG。primary 中斷期間保留 replica 公開資料與 guest mode，絕不升主。正常版本變更保留 current 與 previous，成功確認後清除其他 SHA 程式目錄；備份不自動刪，管理員定期離機驗證與輪替。
-- `Retry` / `Redeploy` 建立新 ID 並使用原固定 SHA；手動回滾可選子集、全叢集、相容歷史 SHA、release 或 `lkg`（已健康時取各台 previous，實際 SHA 記於節點時間線）。觸發前確認各節點 previous 是否相同，若要統一請指定 SHA。錯誤處理只回滾故障節點一次，不動之前成功的節點。關閉瀏覽器不影響工作，詳細紀錄從部署 ID 與 GitHub run 連結追查。
+- `Retry` / `Redeploy` 建立新 ID 並使用原固定 SHA；手動回滾可選子集、全叢集、相容歷史 SHA、release 或 `lkg`（已健康時取各台 previous，實際 SHA 記於節點時間線；重試與重部署永遠沿用原逐節點 SHA，不再讀取移動的 previous；預檢未完成時須重建新請求）。觸發前確認各節點 previous 是否相同，若要統一請指定 SHA。錯誤處理只回滾故障節點一次，不動之前成功的節點。關閉瀏覽器不影響工作，詳細紀錄從部署 ID 與 GitHub run 連結追查。
 
 ## 故障復原與演練
 

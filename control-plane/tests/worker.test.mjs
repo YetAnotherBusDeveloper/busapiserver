@@ -345,3 +345,58 @@ test("node-specific probes redact untrusted fields and reject wrong identity", a
   assert.equal(state.nodes[1].problem, "identity");
   assert.ok(!JSON.stringify(state).includes("DO_NOT_STORE"));
 });
+
+test("Retry and redeploy pin the original per-node LKG targets, including on later retries", async () => {
+  const ids = inventory(env).map((n) => n.id);
+  const { id } = await enqueue(env, "ops", "lkg", {
+    ...plan,
+    action: "rollback",
+    target: "lkg",
+  });
+  const pins = {};
+  for (const [i, node] of ids.entries()) {
+    pins[node] = String(i + 1).repeat(40);
+    await env.DB.prepare(
+      "INSERT INTO events(job,node,phase,sha,at) VALUES(?,?,'checked',?,?)",
+    )
+      .bind(id, node, pins[node], now())
+      .run();
+  }
+  await env.DB.prepare("UPDATE jobs SET state='failed' WHERE id=?")
+    .bind(id)
+    .run();
+  const request = (action, id) =>
+    mutate(env, "ops", { action, id, key: crypto.randomUUID(), confirm: true });
+  const retry = await request("retry", id);
+  await env.DB.prepare("UPDATE jobs SET state='success' WHERE id=?")
+    .bind(retry.id)
+    .run();
+  const again = await request("redeploy", retry.id);
+  await advance(env);
+  const claimed = await callback(env, {
+    type: "claim",
+    run: "123",
+    id: again.id,
+  });
+  assert.deepEqual(claimed.pins, pins);
+});
+
+test("a partial LKG preflight cannot be replayed against new node state", async () => {
+  const { id } = await enqueue(env, "ops", "partial", {
+    ...plan,
+    action: "rollback",
+    target: "lkg",
+  });
+  await env.DB.prepare("UPDATE jobs SET state='failed' WHERE id=?")
+    .bind(id)
+    .run();
+  await assert.rejects(
+    mutate(env, "ops", {
+      action: "retry",
+      id,
+      key: crypto.randomUUID(),
+      confirm: true,
+    }),
+    /incomplete LKG/,
+  );
+});

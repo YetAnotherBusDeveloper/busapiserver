@@ -25,7 +25,9 @@ def main():
                 installed / ".venv/bin/python",
                 "-B",
                 "-c",
-                "import app.main, app.supervisor",
+                "import app.main, app.supervisor; "
+                "from app.api.legal import get_terms_of_service, get_privacy_policy; "
+                "assert get_terms_of_service()['content'] and get_privacy_policy()['content']",
             ],
             cwd=installed,
             env={"PATH": os.defpath, "YABUS_SHARED_DIR": temp},

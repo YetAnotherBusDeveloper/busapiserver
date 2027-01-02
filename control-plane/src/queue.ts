@@ -25,6 +25,7 @@ type Job = {
   state: string;
   nodes: string;
   inventory: string;
+  pins: string;
   created: number;
   started: number;
   ended: number | null;
@@ -54,6 +55,7 @@ export async function enqueue(
   actor: string,
   key: string,
   input: Payload,
+  pins: Record<string, string> = {},
 ) {
   const db = env.DB;
   const find = () =>
@@ -88,8 +90,8 @@ export async function enqueue(
     fingerprint = await digest(env.NODES_JSON.trim());
   const insert = await db
     .prepare(
-      `INSERT OR IGNORE INTO jobs(id,actor,request_key,action,sha,target,nodes,inventory,created)
-    VALUES(?,?,?,?,?,?,?,?,?)`,
+      `INSERT OR IGNORE INTO jobs(id,actor,request_key,action,sha,target,nodes,inventory,pins,created)
+    VALUES(?,?,?,?,?,?,?,?,?,?)`,
     )
     .bind(
       id,
@@ -100,6 +102,7 @@ export async function enqueue(
       target,
       JSON.stringify(selected),
       fingerprint,
+      JSON.stringify(pins),
       now(),
     )
     .run();
@@ -167,11 +170,40 @@ export async function mutate(env: Bindings, actor: string, p: Payload) {
       job.inventory === (await digest(env.NODES_JSON.trim())),
       "inventory changed",
     );
-    return enqueue(env, actor, key, {
-      action: job.action,
-      nodes: JSON.parse(job.nodes),
-      target: job.sha || job.target,
-    });
+    const nodes: string[] = JSON.parse(job.nodes);
+    const pins: Record<string, string> = JSON.parse(job.pins);
+    if (
+      job.action === "rollback" &&
+      job.target === "lkg" &&
+      !Object.keys(pins).length
+    ) {
+      // Every target is durably recorded before the runner is allowed to stage
+      // anything. Never read a changed `previous` pointer on retry/redeploy.
+      const checked = await db
+        .prepare("SELECT node,sha FROM events WHERE job=? AND phase='checked'")
+        .bind(job.id)
+        .all<{ node: string; sha: string }>();
+      check(
+        checked.results.length === nodes.length,
+        "incomplete LKG plan; submit a new rollback",
+      );
+      for (const node of nodes) {
+        const sha = checked.results.find((e) => e.node === node)?.sha;
+        check(matches(sha, SHA), "missing LKG target");
+        pins[node] = sha;
+      }
+    }
+    return enqueue(
+      env,
+      actor,
+      key,
+      {
+        action: job.action,
+        nodes,
+        target: job.sha || job.target,
+      },
+      pins,
+    );
   }
   return enqueue(env, actor, key, p);
 }
@@ -244,6 +276,7 @@ export async function callback(env: Bindings, p: Payload) {
       nodes: JSON.parse(job.nodes),
       sha: job.sha,
       inventory: job.inventory,
+      pins: JSON.parse(job.pins),
     };
   }
   const owner = "id=? AND state='running' AND run=? AND outcome IS NULL";
@@ -431,7 +464,7 @@ export async function snapshot(
             ...base,
             ...status,
             provider: n.provider,
-            panel: n.panel + "/server/" + n.server,
+            panel: n.panel + "/server/" + n.server.slice(0, 8),
             priority: n.priority,
             last: dates.results.find((d) => d.node === n.id)?.last,
           };

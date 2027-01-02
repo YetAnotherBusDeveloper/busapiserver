@@ -273,3 +273,17 @@ def test_manual_dispatch_only_enqueues(monkeypatch):
         monkeypatch.setenv("GITHUB_REF", "refs/heads/other")
         with pytest.raises(Blocked):
             run.main()
+
+
+def test_retry_rollback_uses_per_node_pins_not_moving_previous(cluster):
+    rolling, nodes, log = cluster
+    # After A -> B successfully rolled back, previous on that node now points
+    # to A. Retry of the partial plan should still install B there.
+    rolling.plan.update(
+        action="rollback", sha="", pins={"cx": NEW, "nh": OLD, "third": NEW}
+    )
+    assert rolling.run() == ("success", "")
+    assert (
+        nodes[1].version_sha == OLD
+        and nodes[0].version_sha == nodes[2].version_sha == NEW
+    )

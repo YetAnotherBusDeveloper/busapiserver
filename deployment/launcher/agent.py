@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -39,6 +40,40 @@ else:
         signed,
         verified,
     )
+
+
+def bind_parent(parent):
+    # A killed launcher must not leave a second supervisor serving the old SHA.
+    # Linux only; the launcher is single threaded when Popen forks.
+    import ctypes
+
+    if (
+        ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) != 0
+        or os.getppid() != parent
+    ):
+        os._exit(1)
+
+
+@contextlib.contextmanager
+def tree_fence(root, timeout=90):
+    """The supervisor, API and connector hold the same open file description.
+
+    A new launcher cannot trust its own empty Popen table after a crash. Wait
+    until the kernel closes the last old descriptor before backup or recovery.
+    A stuck child fails closed; never signal an unverified PID from disk.
+    """
+    import fcntl
+
+    with (root / "process-tree.lock").open("a") as lock:
+        until = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(time.monotonic() < until, "health")
+                time.sleep(0.2)
+        yield lock.fileno()
 
 
 class Agent:
@@ -83,6 +118,7 @@ class Agent:
         require(self.child is None or self.child.poll() is not None)
         if self.stopping:
             return
+        self.databases()  # refuse to initialize an empty mount after a reboot
         sha = self.data["current"]
         require(SHA.fullmatch(sha))
         release = self.root / "releases" / sha
@@ -105,9 +141,16 @@ class Agent:
         )
         for name in ("LAUNCHER_KEY", "PYTHONPATH", "PYTHONHOME"):
             env.pop(name, None)
-        self.child = subprocess.Popen(
-            [release / ".venv/bin/python", "-m", "app.supervisor"], cwd=release, env=env
-        )
+        parent = os.getpid()
+        with tree_fence(self.root) as fd:
+            env["YABUS_TREE_FD"] = str(fd)
+            self.child = subprocess.Popen(
+                [release / ".venv/bin/python", "-m", "app.supervisor"],
+                cwd=release,
+                env=env,
+                preexec_fn=lambda: bind_parent(parent),
+                pass_fds=(fd,),
+            )
 
     def drain(self):
         if self.child and self.child.poll() is None:
@@ -121,7 +164,8 @@ class Agent:
                 and not status["connector"]["running"],
                 "health",
             )
-        self.child = None
+        with tree_fence(self.root):
+            self.child = None
 
     def databases(self):
         paths = list(self.shared.rglob("*.db"))
@@ -292,7 +336,12 @@ class Agent:
             self.revert()
         try:
             cmd = verified((self.state / "command.json").read_bytes(), self.key)
-            if cmd["serial"] <= self.data["serial"]:
+            # Only signed command envelopes, never a reflected signed reply.
+            if (
+                not isinstance(cmd, dict)
+                or "op" not in cmd
+                or cmd["serial"] <= self.data["serial"]
+            ):
                 return
         except (OSError, ValueError, KeyError, TypeError, Blocked):
             return  # file may be mid-upload
@@ -332,6 +381,8 @@ def main():
         agent = Agent(
             root, args.node, args.role, os.environ.pop("LAUNCHER_KEY").encode()
         )
+        with tree_fence(root):
+            pass  # Previous supervisor can still be draining after launcher SIGKILL.
         if args.bootstrap and not agent.data:
             agent.bootstrap(*args.bootstrap)
         agent.run()

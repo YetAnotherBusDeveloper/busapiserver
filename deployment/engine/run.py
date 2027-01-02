@@ -73,6 +73,8 @@ def bundle(sha):
         "--format=tar.gz",
         sha,
         "app",
+        "TERMS.md",
+        "PRIVACY.md",
         "deployment/compat.json",
         "deployment/runtime.lock",
     )
@@ -153,7 +155,8 @@ class Rolling:
             if n in self.selected:
                 target = self.plan["sha"]
                 if not target and self.plan["action"] == "rollback":
-                    target = s["previous"]
+                    pins = self.plan.get("pins")
+                    target = pins[n.id] if pins else s["previous"]
                 require(target and SHA.fullmatch(target), "compatibility")
                 contracts.add(version_contract(target))
                 self.targets[n.id] = target

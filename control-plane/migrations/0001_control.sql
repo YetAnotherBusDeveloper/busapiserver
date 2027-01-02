@@ -4,7 +4,7 @@ CREATE TABLE jobs (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE, actor TEXT NOT NULL, request_key TEXT NOT NULL UNIQUE,
   action TEXT NOT NULL, sha TEXT NOT NULL, target TEXT NOT NULL, nodes TEXT NOT NULL,
-  inventory TEXT NOT NULL, created INTEGER NOT NULL, started INTEGER, ended INTEGER,
+  inventory TEXT NOT NULL, pins TEXT NOT NULL DEFAULT '{}', created INTEGER NOT NULL, started INTEGER, ended INTEGER,
   state TEXT NOT NULL DEFAULT 'queued' CHECK (state IN
     ('queued','dispatching','running','attention','success','failed','recovered')),
   run TEXT UNIQUE, claimed INTEGER, outcome TEXT, error TEXT

@@ -91,15 +91,19 @@ def describe_exit(returncode: int | None) -> dict[str, Any]:
     return info
 
 
-def _set_parent_death_signal() -> None:  # pragma: no cover - Linux only
+def _set_parent_death_signal(parent: int, required: bool) -> None:  # pragma: no cover - Linux only
     """Linux: have the kernel SIGTERM the child if the supervisor dies."""
     try:
         import ctypes
 
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0 and required:  # PR_SET_PDEATHSIG
+            os._exit(1)
+        if os.getppid() != parent:
+            os._exit(1)
     except Exception:
-        pass
+        if required:
+            os._exit(1)
 
 
 class ManagedProcess:
@@ -132,7 +136,11 @@ class ManagedProcess:
         else:
             kwargs["start_new_session"] = True
             if sys.platform.startswith("linux"):
-                kwargs["preexec_fn"] = _set_parent_death_signal
+                parent = os.getpid()
+                fenced = "YABUS_TREE_FD" in env
+                if fenced:
+                    kwargs["pass_fds"] = (int(env["YABUS_TREE_FD"]),)
+                kwargs["preexec_fn"] = lambda: _set_parent_death_signal(parent, fenced)
         if self._capture_output:
             kwargs.update(stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         with self._lock:
