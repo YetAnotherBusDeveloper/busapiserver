@@ -349,7 +349,7 @@ python -m app.supervisor -- uvicorn app.main:app --host 127.0.0.1 --port 8000
 - 既有行為未變更：primary 的每週靜態同步仍以改名方式替換 `bus.db`，且不會保留 primary 自己學到的 `source='eta'` 旅行時間（replica 會保留自己的）。
 - replica 的 `/api/v1/admin/eta-observations` 需要 primary 可連線才能驗證管理員。
 
-## YaBus 宣傳首頁
+## YABus 宣傳首頁
 
 FastAPI 在 [bus.avianjay.sbs](https://bus.avianjay.sbs/) 的根路徑提供宣傳首頁。
 頁面、樣式與圖片位於 `app/web/landing.html`、`app/web/landing.css`、`app/web/landing-assets/`。
