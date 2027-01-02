@@ -659,6 +659,40 @@ class ReminderTests(MCPAccountTestBase):
             "date": "2026-01-01", "start_time": "07:00", "end_time": "08:00"})
         self.assertIn("invalid_schedule", past)
 
+    def test_once_reminder_dedupe_distinguishes_effective_start_times(self) -> None:
+        _, tokens = self.authorize()
+        token = tokens["access_token"]
+        now = int(datetime(2027, 1, 4, 7, 0, tzinfo=TAIPEI).timestamp())
+        duration = {"duration_minutes": 180}
+        future = {"date": "2027-01-04", "start_time": "09:00", "end_time": "10:00"}
+
+        with patch("app.integrations.reminders.now_seconds", return_value=now):
+            # Same end time but different notification windows, in either
+            # creation order. Exact repeats should still reuse their own row.
+            for stop, first, second in (("1002", future, duration), ("1003", duration, future)):
+                with self.subTest(stop=stop):
+                    base = {"route_id": "TPE307", "path_id": 0, "stop_id": stop,
+                            "threshold_minutes": 3, "schedule_type": "once"}
+                    one, _ = self.confirm(token, "create_arrival_reminder", {**base, **first})
+                    two, _ = self.confirm(token, "create_arrival_reminder", {**base, **second})
+                    self.assertFalse(one["duplicate"])
+                    self.assertFalse(two["duplicate"])
+                    self.assertNotEqual(one["reminder"]["reminder_id"], two["reminder"]["reminder_id"])
+                    for args, original in ((first, one), (second, two)):
+                        repeated, _ = self.confirm(token, "create_arrival_reminder", {**base, **args})
+                        self.assertTrue(repeated["duplicate"])
+                        self.assertEqual(repeated["reminder"]["reminder_id"], original["reminder"]["reminder_id"])
+
+            # Once a scheduled window is already active, its effective start
+            # is now, like a duration-based reminder with the same end.
+            base = {"route_id": "TPE307", "path_id": 0, "stop_id": "1001",
+                    "threshold_minutes": 3, "schedule_type": "once"}
+            ongoing, _ = self.confirm(token, "create_arrival_reminder", {
+                **base, "date": "2027-01-04", "start_time": "06:00", "end_time": "10:00"})
+            repeated, _ = self.confirm(token, "create_arrival_reminder", {**base, **duration})
+            self.assertTrue(repeated["duplicate"])
+            self.assertEqual(repeated["reminder"]["reminder_id"], ongoing["reminder"]["reminder_id"])
+
     def test_discord_channel_needs_a_link_and_bob_cannot_use_alices(self) -> None:
         self.link_alice_discord()
         _, bob = self.authorize(login=self.bob_phone)

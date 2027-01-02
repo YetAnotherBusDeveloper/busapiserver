@@ -338,11 +338,13 @@ def _find_identical(
                 and row["window_end_minute"] == schedule.window_end
             ):
                 return row
-        elif row["once_until"] is not None and abs(int(row["once_until"]) - schedule.once_until) <= 300 and (
-            schedule.once_from is None or row["once_from"] is None
-            or abs(int(row["once_from"]) - schedule.once_from) <= 300
-        ) and int(row["once_until"]) > now:
-            return row
+        elif row["once_until"] is not None and int(row["once_until"]) > now:
+            # Duration-based reminders are active immediately. Compare the
+            # remaining windows, not NULL as a wildcard for a future start.
+            existing_start = max(now, int(row["once_from"])) if row["once_from"] is not None else now
+            requested_start = max(now, schedule.once_from) if schedule.once_from is not None else now
+            if existing_start == requested_start and abs(int(row["once_until"]) - schedule.once_until) <= 300:
+                return row
     return None
 
 
