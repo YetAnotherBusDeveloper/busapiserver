@@ -21,7 +21,7 @@ Bus API Server 是一個以 FastAPI 打造的交通資訊後端，整合 [TDX �
 ### AI 助理與 MCP
 
 - `/mcp/public` 提供免登入的路線、站點、到站、班表與警示查詢。
-- `/mcp` 支援 OAuth 2.1／PKCE，讓 ChatGPT、Claude 與 Gemini Connected Apps 讀取使用者已同步的收藏。
+- `/mcp` 支援 OAuth 2.1／PKCE，讓 ChatGPT、Claude 與 Gemini Connected Apps 在使用者逐項勾選的權限內讀取收藏與裝置，並在使用者確認後建立到站提醒、傳送乘車要求或路線到手機。
 - 網頁帳號頁可管理與撤銷 AI 授權。部署、平台接入與測試見 [MCP.md](MCP.md)。
 
 ### Discord Bot 整合
@@ -1012,7 +1012,7 @@ https://bus.avianjay.sbs/api/v1/auth/apple-notifications
 
 ### 刪除帳號
 
-`DELETE /api/v1/auth/account` 會刪除目前登入的帳號與所有屬於它的資料（同步資料、意見回饋、裝置、AI 收藏授權、Discord Bot 連結與待送事件、到站提醒及遠端乘車要求等）。App 的帳號頁面與網頁版 `/account` 都有刪除按鈕。
+`DELETE /api/v1/auth/account` 會刪除目前登入的帳號與所有屬於它的資料（同步資料、意見回饋、裝置、AI 授權與操作確認紀錄、Discord Bot 連結與待送事件、到站提醒、遠端乘車要求及路線推送等）。App 的帳號頁面與網頁版 `/account` 都有刪除按鈕。
 
 ### Redirect 白名單
 

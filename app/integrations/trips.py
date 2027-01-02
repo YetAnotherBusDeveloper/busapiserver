@@ -1,8 +1,10 @@
 """Remote trip-tracking requests ("start tracking this trip on my phone").
 
-A client (the Discord bot, or any other signed-in client) asks for one of the
-account's devices to track a trip: route direction, boarding stop and
-destination. The server validates it, then pushes a notification to that
+A client (the Discord bot, an MCP client with ``trips:write``, or any other
+signed-in client) asks for one of the account's devices to track a trip: route
+direction, boarding stop and destination. A request from a Discord link or an
+MCP grant stays bound to it (``source_link_id`` / ``source_grant_id``) and is
+cancelled, or skipped at send and fetch time, once that is no longer in force. The server validates it, then pushes a notification to that
 device. Tapping it opens the route screen with both stops chosen; the existing
 trip monitor starts from there (Android foreground service / iOS Live
 Activity), which is the only path Android 14+ allows for a location foreground
@@ -31,11 +33,12 @@ from app.config import Settings
 from app.db import get_connection
 
 from . import push as push_service
-from .actors import AccountActor
-from .common import IntegrationError, dumps, loads_object, new_public_id, now_seconds
+from .actors import AccountActor, assert_still_authorized
+from .common import IntegrationError, check_source_quota, dumps, loads_object, new_public_id, now_seconds
 from .devices import get_device_target
 from .events import enqueue_event, notify_new_events
 from .links import DISCORD_CLIENT_ID, SCOPE_TRIPS_WRITE, authorized_link
+from .mcp_access import MCP_SOURCE, authorized_grant
 from .transit import app_route_path, describe_stops
 
 OPEN_STATUSES = ("pending", "delivered", "opened")
@@ -73,6 +76,7 @@ def _payload(row: sqlite3.Row, *, device_name: str | None = None) -> dict[str, A
         "app_link": details.get("app_link"),
         "push_status": row["push_status"],
         "source": row["source_client"] or "app",
+        "source_name": details.get("source_name"),
         "created_at": int(row["created_at"]),
         "updated_at": int(row["updated_at"]),
         "expires_at": int(row["expires_at"]),
@@ -100,7 +104,7 @@ def _enqueue_status_event(connection: sqlite3.Connection, row: sqlite3.Row, stat
     return event_id is not None
 
 
-def create_trip_request(
+def preview_trip_request(
     settings: Settings,
     *,
     actor: AccountActor,
@@ -110,8 +114,9 @@ def create_trip_request(
     board_stopid: str,
     dest_stopid: str,
     ttl_seconds: int | None = None,
-    enqueue: Callable | None = None,
 ) -> dict[str, Any]:
+    """Validate a trip request without writing anything (device, capability,
+    route, direction and stop order) and describe it with server-side names."""
     target = get_device_target(settings, account_id=actor.account_id, device_id=device_id)
     if not target["can_start_trip"]:
         raise IntegrationError(409, "device_unavailable", "Trip confirmation is not enabled on this device.")
@@ -123,7 +128,34 @@ def create_trip_request(
         raise IntegrationError(
             422, "invalid_trip", "The destination must come after the boarding stop on this direction."
         )
-    ttl = max(60, min(ttl_seconds or settings.trip_request_ttl_seconds, _MAX_TTL_SECONDS))
+    return {
+        "target": target,
+        "described": described,
+        "board": board,
+        "dest": dest,
+        "ttl_seconds": max(60, min(ttl_seconds or settings.trip_request_ttl_seconds, _MAX_TTL_SECONDS)),
+    }
+
+
+def create_trip_request(
+    settings: Settings,
+    *,
+    actor: AccountActor,
+    device_id: int,
+    routeid: str,
+    pathid: int,
+    board_stopid: str,
+    dest_stopid: str,
+    ttl_seconds: int | None = None,
+    enqueue: Callable | None = None,
+    quota: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    checked = preview_trip_request(
+        settings, actor=actor, device_id=device_id, routeid=routeid, pathid=pathid,
+        board_stopid=board_stopid, dest_stopid=dest_stopid, ttl_seconds=ttl_seconds,
+    )
+    target, described, board, dest = checked["target"], checked["described"], checked["board"], checked["dest"]
+    ttl = checked["ttl_seconds"]
     request_id = new_public_id("trip")
     app_link = app_route_path(
         described["routeid"],
@@ -139,17 +171,16 @@ def create_trip_request(
         "device_name": target["device_name"],
         "app_link": app_link,
     }
+    if actor.kind == "mcp":
+        details["source_name"] = actor.client_name
     source_link_id = actor.link.id if actor.kind == "service" and actor.link is not None else None
+    source_grant_id = actor.grant_id if actor.kind == "mcp" else None
 
     with get_connection(settings.app_db_path) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
             now = now_seconds()
-            if actor.kind == "service" and not authorized_link(
-                connection, link_id=source_link_id, client_id=DISCORD_CLIENT_ID,
-                account_id=actor.account_id, scope=SCOPE_TRIPS_WRITE,
-            ):
-                raise IntegrationError(403, "not_linked", "The link is no longer active.")
+            assert_still_authorized(connection, actor, SCOPE_TRIPS_WRITE)
             login = connection.execute(
                 """SELECT t.id FROM account_device_tokens t JOIN account_devices d
                    ON d.id=t.device_id AND d.account_id=t.account_id
@@ -184,6 +215,10 @@ def create_trip_request(
                 result = _payload(duplicate)
                 result["duplicate"] = True
                 return result
+            check_source_quota(
+                connection, "trip_requests", account_id=actor.account_id,
+                source_client=actor.source_client, quota=quota, now=now,
+            )
 
             previous = connection.execute(
                 f"""
@@ -206,9 +241,9 @@ def create_trip_request(
                 """
                 INSERT INTO trip_requests
                     (id, account_id, target_device_id, routeid, pathid, board_stopid, dest_stopid,
-                     details_json, status, source_client, source_link_id,
+                     details_json, status, source_client, source_link_id, source_grant_id,
                      created_at, updated_at, expires_at, target_token_id, push_status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request_id,
@@ -219,8 +254,9 @@ def create_trip_request(
                     board["stopid"],
                     dest["stopid"],
                     dumps(details),
-                    actor.client_id if actor.kind == "service" else "app",
+                    actor.source_client,
                     source_link_id,
+                    source_grant_id,
                     now,
                     now,
                     now + ttl,
@@ -257,15 +293,19 @@ def _push_trip(settings: Settings, request_id: str) -> None:
         row = connection.execute("SELECT * FROM trip_requests WHERE id=?", (request_id,)).fetchone()
     details = loads_object(row["details_json"])
     device_id = row["target_device_id"]
+    # Fixed wording only: a client's self-chosen name never reaches a notification.
+    via_ai = row["source_client"] == MCP_SOURCE
     push = push_service.send_to_devices(
         settings,
         account_id=row["account_id"],
         device_ids=[device_id],
         kind="trip_request",
         title=f"開始追蹤 {details['route_name']}？",
-        body=f"{details['board_stop_name']} → {details['dest_stop_name']}　點一下檢視乘車要求",
+        body=f"{details['board_stop_name']} → {details['dest_stop_name']}　"
+        + ("AI 助理傳來的乘車要求，點一下檢視" if via_ai else "點一下檢視乘車要求"),
         english=(f"Track {details['route_name']}?",
-                 f"{details['board_stop_name']} → {details['dest_stop_name']} · Tap to review"),
+                 f"{details['board_stop_name']} → {details['dest_stop_name']} · "
+                 + ("From your AI assistant · Tap to review" if via_ai else "Tap to review")),
         link_path=app_route_path(
             row["routeid"],
             pathid=row["pathid"],
@@ -344,11 +384,23 @@ def pending_for_device(settings: Settings, *, account_id: int, device_id: int) -
     return [_payload(row) for row in rows]
 
 
+def source_authorized(connection: sqlite3.Connection, row: sqlite3.Row, scope: str = SCOPE_TRIPS_WRITE) -> bool:
+    """Whether the link or MCP grant a row came through is still in force.
+    Rows from the app itself carry no delegation and always pass."""
+    if row["source_client"] == DISCORD_CLIENT_ID:
+        return bool(authorized_link(
+            connection, link_id=row["source_link_id"], client_id=DISCORD_CLIENT_ID,
+            account_id=row["account_id"], scope=scope,
+        ))
+    if row["source_client"] == MCP_SOURCE:
+        return authorized_grant(
+            connection, grant_id=row["source_grant_id"], account_id=row["account_id"], scope=scope
+        ) is not None
+    return True
+
+
 def _still_authorized(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
-    return row["source_client"] != DISCORD_CLIENT_ID or bool(authorized_link(
-        connection, link_id=row["source_link_id"], client_id=DISCORD_CLIENT_ID,
-        account_id=row["account_id"], scope=SCOPE_TRIPS_WRITE,
-    ))
+    return source_authorized(connection, row, SCOPE_TRIPS_WRITE)
 
 
 def _transition(
@@ -360,12 +412,15 @@ def _transition(
     reason: str | None,
     device_id: int | None,
     token_id: int | None = None,
+    actor: AccountActor | None = None,
 ) -> dict[str, Any]:
     now = now_seconds()
     notify = False
     with get_connection(settings.app_db_path) as connection:
         try:
             connection.execute("BEGIN IMMEDIATE")
+            if actor is not None:
+                assert_still_authorized(connection, actor, SCOPE_TRIPS_WRITE)
             row = connection.execute(
                 "SELECT * FROM trip_requests WHERE id = ? AND account_id = ?", (request_id, account_id)
             ).fetchone()
@@ -446,6 +501,7 @@ def cancel_trip_request(settings: Settings, *, actor: AccountActor, request_id: 
         new_status="cancelled",
         reason=None,
         device_id=None,
+        actor=actor,
     )
 
 

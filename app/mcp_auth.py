@@ -2,6 +2,26 @@
 
 The MCP SDK owns protocol parsing, redirect matching and PKCE verification.
 This module owns consent, account binding and atomic credential lifecycle.
+
+Scopes
+------
+Each grant stores the scopes the user approved (``mcp_grants.scopes``, a JSON
+list; NULL on grants from before granular scopes, which mean exactly
+``favorites:read``). Tokens carry a subset, and every load intersects them
+with the grant again, so an existing grant never gains a scope: more access
+needs a new authorization the user approves. A request without ``scope``
+still asks for ``favorites:read`` only. Dynamic clients registered before
+granular scopes (``mcp_clients.scope_policy = 'legacy'``) may ask for the new
+scopes in a re-authorization; new registrations are bound to what they
+registered (all supported scopes when they registered none).
+
+When the same client is authorized again for the same account, the new grant
+replaces the old one once its code is exchanged (open phone-bound work moves
+over within the new scopes). Revoking a grant, by token revocation, refresh
+token reuse, the connection page or superseding, cancels its pending trip
+requests and route shares in the same transaction
+(:func:`app.integrations.mcp_access.release_grants`); reminders the user
+confirmed keep running unless the user also pauses them on the connection page.
 """
 
 from __future__ import annotations
@@ -43,6 +63,23 @@ from app.auth_service import (
 )
 from app.config import Settings
 from app.db import get_connection
+from app.integrations.mcp_access import (
+    McpGrant,
+    clean_client_name,
+    grant_reminder_counts,
+    parse_grant_scopes,
+    pause_grant_reminders,
+    release_grants,
+    transfer_grants,
+)
+from app.integrations.scopes import (
+    LEGACY_MCP_SCOPE,
+    MCP_SCOPE_DESCRIPTIONS,
+    MCP_SCOPE_LABELS,
+    MCP_SCOPES,
+    WRITE_SCOPES,
+    normalize_scopes,
+)
 from app.mcp_review import (
     SCHEMA as REVIEW_SCHEMA,
 )
@@ -52,7 +89,10 @@ from app.mcp_review import (
 )
 from app.rate_limit import check_rate_limit
 
-SCOPE = "favorites:read"
+# The scope an authorization request without ``scope`` gets (and all that
+# existed before scopes were granular).
+SCOPE = LEGACY_MCP_SCOPE
+ALL_SCOPES: tuple[str, ...] = MCP_SCOPES
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 86400
 GRANT_TTL = 90 * 86400
@@ -87,7 +127,17 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
     kind TEXT NOT NULL, scopes TEXT NOT NULL, expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_mcp_tokens_grant ON mcp_tokens(grant_id);
+CREATE TABLE IF NOT EXISTS mcp_confirmations (
+    hash TEXT PRIMARY KEY, grant_id TEXT NOT NULL REFERENCES mcp_grants(id) ON DELETE CASCADE,
+    tool TEXT NOT NULL, arguments_hash TEXT NOT NULL, created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL, claimed_at INTEGER, result TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_confirmations_grant ON mcp_confirmations(grant_id);
 """
+
+
+def _json_scopes(scopes) -> str:
+    return json.dumps(list(normalize_scopes(scopes)))
 
 
 def digest(value: str) -> str:
@@ -128,14 +178,39 @@ class MCPAuthorizationProvider:
         with get_connection(self.settings.app_db_path) as db:
             db.executescript(SCHEMA)
             db.executescript(REVIEW_SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+            # Existing grants keep NULL scopes, i.e. exactly favorites:read.
+            if "scopes" not in {r["name"] for r in db.execute("PRAGMA table_info(mcp_grants)")}:
+                db.execute("ALTER TABLE mcp_grants ADD COLUMN scopes TEXT")
+            if "scope_policy" not in {r["name"] for r in db.execute("PRAGMA table_info(mcp_clients)")}:
+                db.execute(
+                    "ALTER TABLE mcp_clients ADD COLUMN scope_policy TEXT NOT NULL DEFAULT 'legacy'"
+                )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_mcp_grants_client ON mcp_grants(account_id, client_id)"
+            )
             db.commit()
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         with get_connection(self.settings.app_db_path) as db:
             row = db.execute(
-                "SELECT metadata FROM mcp_clients WHERE client_id=?", (client_id,)
+                "SELECT metadata, scope_policy FROM mcp_clients WHERE client_id=?", (client_id,)
             ).fetchone()
-        return OAuthClientInformationFull.model_validate_json(row[0]) if row else None
+        if row is None:
+            return None
+        client = OAuthClientInformationFull.model_validate_json(row["metadata"])
+        if row["scope_policy"] == "legacy":
+            # Registered when favorites:read was the only scope. It may ask for
+            # the new scopes in a re-authorization; the user still approves
+            # each one and the existing grant never changes.
+            client = client.model_copy(update={"scope": " ".join(ALL_SCOPES)})
+        return client
+
+    def client_name(self, client_id: str) -> str:
+        with get_connection(self.settings.app_db_path) as db:
+            row = db.execute("SELECT metadata FROM mcp_clients WHERE client_id=?", (client_id,)).fetchone()
+        name = json.loads(row["metadata"]).get("client_name") if row else None
+        return clean_client_name(name)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         uris = client_info.redirect_uris or []
@@ -179,7 +254,7 @@ class MCPAuthorizationProvider:
                     "invalid_client_metadata", "Registration capacity reached"
                 )
             db.execute(
-                "INSERT INTO mcp_clients VALUES (?,?,?)",
+                "INSERT INTO mcp_clients(client_id,metadata,created_at,scope_policy) VALUES (?,?,?,'granular')",
                 (stored.client_id, stored.model_dump_json(), int(time.time())),
             )
             db.commit()
@@ -195,10 +270,13 @@ class MCPAuthorizationProvider:
             raise AuthorizeError("invalid_request", "State is too long")
         if params.resource not in {None, self.resource}:
             raise AuthorizeError("invalid_request", "Unknown resource")
-        if set(params.scopes or [SCOPE]) != {SCOPE}:
-            raise AuthorizeError("invalid_scope", "Only favorites:read is supported")
+        asked = set(params.scopes or [SCOPE])
+        if not asked or asked - set(ALL_SCOPES):
+            raise AuthorizeError(
+                "invalid_scope", "Supported scopes: " + " ".join(ALL_SCOPES)
+            )
         params = params.model_copy(
-            update={"resource": self.resource, "scopes": [SCOPE]}
+            update={"resource": self.resource, "scopes": list(normalize_scopes(asked))}
         )
         pending_id = secrets.token_urlsafe(32)
         with get_connection(self.settings.app_db_path) as db:
@@ -212,6 +290,11 @@ class MCPAuthorizationProvider:
             db.execute("DELETE FROM mcp_codes WHERE expires_at<=?", (int(time.time()),))
             db.execute(
                 "DELETE FROM mcp_tokens WHERE expires_at<=?", (int(time.time()),)
+            )
+            # Confirmation replays only matter while a client may still retry.
+            db.execute(
+                "DELETE FROM mcp_confirmations WHERE expires_at<=?",
+                (int(time.time()) - 86400,),
             )
             db.execute(
                 "INSERT INTO mcp_pending(id,client_id,params,expires_at) VALUES(?,?,?,?)",
@@ -239,24 +322,34 @@ class MCPAuthorizationProvider:
             )
         return row
 
-    def complete_consent(self, pending_id: str, account_id: int, approve: bool) -> str:
+    def complete_consent(
+        self, pending_id: str, account_id: int, approve: bool, scopes: list[str] | None = None
+    ) -> str:
+        """Finish a consent. ``scopes`` is what the user left checked (None:
+        everything requested, as the pre-granular form submitted)."""
         now = int(time.time())
         with get_connection(self.settings.app_db_path) as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "DELETE FROM mcp_pending WHERE id=? AND expires_at>? RETURNING *",
-                (pending_id, now),
+                "SELECT * FROM mcp_pending WHERE id=? AND expires_at>?", (pending_id, now)
             ).fetchone()
             if row is None:
                 raise HTTPException(
                     400, "Authorization request expired or already used"
                 )
             params = AuthorizationParams.model_validate_json(row["params"])
+            requested = normalize_scopes(params.scopes or [SCOPE])
+            granted = requested if scopes is None else normalize_scopes(scopes)
+            if approve and (not granted or not set(granted) <= set(requested)):
+                raise HTTPException(400, "Choose at least one of the requested permissions.")
+            db.execute("DELETE FROM mcp_pending WHERE id=?", (pending_id,))
             query = {"state": params.state} if params.state is not None else {}
             if approve:
                 grant_id, code = secrets.token_urlsafe(24), secrets.token_urlsafe(32)
+                params = params.model_copy(update={"scopes": list(granted)})
                 db.execute(
-                    "INSERT INTO mcp_grants VALUES(?,?,?,?,?,NULL,?)",
+                    """INSERT INTO mcp_grants(id,account_id,client_id,created_at,expires_at,revoked_at,resource,scopes)
+                       VALUES(?,?,?,?,?,NULL,?,?)""",
                     (
                         grant_id,
                         account_id,
@@ -264,11 +357,12 @@ class MCPAuthorizationProvider:
                         now,
                         now + GRANT_TTL,
                         self.resource,
+                        _json_scopes(granted),
                     ),
                 )
                 db.execute(
                     "INSERT INTO mcp_codes(hash,grant_id,params,expires_at) VALUES(?,?,?,?)",
-                    (digest(code), grant_id, row["params"], now + 120),
+                    (digest(code), grant_id, params.model_dump_json(), now + 120),
                 )
                 query["code"] = code
             else:
@@ -306,6 +400,11 @@ class MCPAuthorizationProvider:
         ).fetchone()
         if grant is None:
             raise TokenError("invalid_grant", "Authorization expired or revoked")
+        # Never more than the grant the user approved, whatever is asked for.
+        allowed = parse_grant_scopes(grant["scopes"])
+        scopes = [scope for scope in normalize_scopes(scopes) if scope in allowed]
+        if not scopes:
+            raise TokenError("invalid_scope", "No approved scope was requested")
         access = secrets.token_urlsafe(32)
         access_ttl = min(ACCESS_TTL, grant["expires_at"] - now)
         db.execute(
@@ -344,15 +443,57 @@ class MCPAuthorizationProvider:
             if row is None:
                 raise TokenError("invalid_grant", "Code expired or already used")
             tokens = self._issue_tokens(db, row["grant_id"], authorization_code.scopes)
+            self._supersede(db, row["grant_id"])
             db.commit()
         return tokens
+
+    def _supersede(self, db, grant_id: str) -> None:
+        """A new grant for the same client and account replaces the older ones."""
+        now = int(time.time())
+        grant = db.execute("SELECT * FROM mcp_grants WHERE id=?", (grant_id,)).fetchone()
+        older = [
+            r["id"]
+            for r in db.execute(
+                """SELECT id FROM mcp_grants WHERE account_id=? AND client_id=? AND id!=?
+                   AND revoked_at IS NULL""",
+                (grant["account_id"], grant["client_id"], grant_id),
+            ).fetchall()
+        ]
+        if not older:
+            return
+        transfer_grants(
+            db,
+            older,
+            McpGrant(
+                id=grant["id"],
+                account_id=int(grant["account_id"]),
+                client_id=grant["client_id"],
+                scopes=parse_grant_scopes(grant["scopes"]),
+                expires_at=int(grant["expires_at"]),
+            ),
+            now=now,
+        )
+        self._revoke_rows(db, older, now=now)
+
+    @staticmethod
+    def _revoke_rows(db, grant_ids: list[str], *, now: int) -> None:
+        """Revoke and release, inside the caller's transaction."""
+        ids = [str(grant_id) for grant_id in grant_ids if grant_id]
+        if not ids:
+            return
+        db.execute(
+            f"UPDATE mcp_grants SET revoked_at=? WHERE id IN ({','.join('?' for _ in ids)}) AND revoked_at IS NULL",
+            (now, *ids),
+        )
+        release_grants(db, ids, now=now)
 
     def _load_token(self, value: str, kind: str):
         if len(value) > 512:
             return None
         with get_connection(self.settings.app_db_path) as db:
             return db.execute(
-                """SELECT t.*,g.client_id,g.account_id,g.resource FROM mcp_tokens t JOIN mcp_grants g ON g.id=t.grant_id
+                """SELECT t.*,g.client_id,g.account_id,g.resource,g.scopes AS grant_scopes
+                FROM mcp_tokens t JOIN mcp_grants g ON g.id=t.grant_id
                 JOIN accounts a ON a.id=g.account_id WHERE t.hash=? AND t.kind=? AND t.expires_at>?
                 AND g.expires_at>? AND g.revoked_at IS NULL AND g.resource=?""",
                 (
@@ -364,13 +505,19 @@ class MCPAuthorizationProvider:
                 ),
             ).fetchone()
 
+    @staticmethod
+    def _effective_scopes(row) -> list[str]:
+        """Token scopes, never beyond the grant's approved scopes."""
+        allowed = parse_grant_scopes(row["grant_scopes"])
+        return [scope for scope in normalize_scopes(json.loads(row["scopes"])) if scope in allowed]
+
     async def load_access_token(self, token: str):
         row = self._load_token(token, "access")
         return (
             AccountAccess(
                 token=token,
                 client_id=row["client_id"],
-                scopes=json.loads(row["scopes"]),
+                scopes=self._effective_scopes(row),
                 expires_at=row["expires_at"],
                 resource=self.resource,
                 subject=str(row["account_id"]),
@@ -394,7 +541,7 @@ class MCPAuthorizationProvider:
         return AccountRefresh(
             token=refresh_token,
             client_id=row["client_id"],
-            scopes=json.loads(row["scopes"]),
+            scopes=self._effective_scopes(row),
             expires_at=row["expires_at"],
             resource=self.resource,
             subject=str(row["account_id"]),
@@ -421,10 +568,7 @@ class MCPAuthorizationProvider:
                         (digest(refresh_token.token),),
                     ).fetchone()
                 ):
-                    db.execute(
-                        "UPDATE mcp_grants SET revoked_at=? WHERE id=?",
-                        (int(time.time()), refresh_token.grant_id),
-                    )
+                    self._revoke_rows(db, [refresh_token.grant_id], now=int(time.time()))
                     db.commit()
                 raise TokenError("invalid_grant", "Invalid refresh token")
             if not set(scopes).issubset(json.loads(row["scopes"])):
@@ -446,39 +590,51 @@ class MCPAuthorizationProvider:
 
     async def revoke_token(self, token):
         with get_connection(self.settings.app_db_path) as db:
-            db.execute(
-                "UPDATE mcp_grants SET revoked_at=? WHERE id=?",
-                (int(time.time()), token.grant_id),
-            )
+            db.execute("BEGIN IMMEDIATE")
+            self._revoke_rows(db, [token.grant_id], now=int(time.time()))
             db.commit()
 
     def account_grants(self, account_id: int):
         with get_connection(self.settings.app_db_path) as db:
             rows = db.execute(
-                """SELECT g.id,g.created_at,g.expires_at,c.metadata FROM mcp_grants g
+                """SELECT g.id,g.client_id,g.created_at,g.expires_at,g.scopes,c.metadata FROM mcp_grants g
                 JOIN mcp_clients c ON c.client_id=g.client_id WHERE g.account_id=? AND g.revoked_at IS NULL AND g.expires_at>?
                 ORDER BY g.created_at DESC""",
                 (account_id, int(time.time())),
             ).fetchall()
+            reminders = grant_reminder_counts(db, [row["id"] for row in rows])
         return [
             {
                 "id": row["id"],
+                "client_id": row["client_id"],
                 "client_name": json.loads(row["metadata"]).get("client_name")
                 or "MCP client",
                 "created_at": row["created_at"],
                 "expires_at": row["expires_at"],
-                "scope": SCOPE,
+                "scopes": list(normalize_scopes(parse_grant_scopes(row["scopes"]))),
+                "scope": " ".join(normalize_scopes(parse_grant_scopes(row["scopes"]))),
+                "active_reminders": reminders.get(row["id"], 0),
             }
             for row in rows
         ]
 
-    def revoke_grant(self, grant_id: str, account_id: int):
+    def revoke_grant(self, grant_id: str, account_id: int, *, pause_reminders: bool = False) -> dict:
+        """Revoke one of the account's grants. Its pending trip requests and
+        route shares are cancelled; its reminders keep running unless the
+        user also asked to pause them."""
+        now = int(time.time())
         with get_connection(self.settings.app_db_path) as db:
-            db.execute(
-                "UPDATE mcp_grants SET revoked_at=? WHERE id=? AND account_id=?",
-                (int(time.time()), grant_id, account_id),
-            )
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT id FROM mcp_grants WHERE id=? AND account_id=?", (grant_id, account_id)
+            ).fetchone()
+            paused = 0
+            if row is not None:
+                self._revoke_rows(db, [row["id"]], now=now)
+                if pause_reminders:
+                    paused = pause_grant_reminders(db, [row["id"]], account_id=account_id, now=now)
             db.commit()
+        return {"revoked": row is not None, "paused_reminders": paused}
 
 
 class HashedClientAuthenticator:
@@ -570,6 +726,7 @@ def page(
         "button,a.button{display:inline-block;background:#176954;color:white;border:0;border-radius:8px;"
         "padding:12px 20px;font:inherit;margin:8px 8px 8px 0;text-decoration:none;cursor:pointer}"
         "button.secondary{background:#e6eeeb;color:#173b33}small{overflow-wrap:anywhere}a{color:#176954}"
+        "ul.scopes{list-style:none;padding:0}ul.scopes li{margin:12px 0}form.grant{border-top:1px solid #dfe8e5;padding-top:12px}"
         f"</style><main><p>YABus · 帳號連接</p><h1>{html.escape(title)}</h1>{body}</main></html>",
         headers={
             "Cache-Control": "no-store",
@@ -626,11 +783,13 @@ async def consent_page(provider, request):
         if review_account is not None
         else ""
     )
-    body = f"<p><strong>{html.escape(client.client_name or 'MCP client')}</strong> 想要讀取你的 YABus 收藏與分類，並查詢收藏站牌的到站時間。</p>"
+    requested = normalize_scopes(params.scopes or [SCOPE])
+    client_label = html.escape(client.client_name or "MCP client")
+    body = f"<p><strong>{client_label}</strong> 想要存取你的 YABus 帳號。</p>"
     body += f"<p>連接目的地：<small>{html.escape(urlsplit(str(params.redirect_uri)).netloc)}</small></p>"
-    body += "<p>授權範圍：讀取已同步的收藏。有效期間最長 90 天，可隨時撤銷。</p>"
     if principal is None:
-        body += "<p>請先登入存有收藏的 YABus 帳號。</p>"
+        body += "<p>要求的權限：</p>" + _scope_list(requested, selectable=False)
+        body += "<p>有效期間最長 90 天，可隨時撤銷。請先登入要連接的 YABus 帳號。</p>"
         for provider_name, label in _login_providers(provider.settings).items():
             body += f"<a class='button' href='/oauth/login/{provider_name}?{urlencode({'request_id': pending_id})}'>使用 {label} 登入</a>"
         body += review_link
@@ -652,8 +811,24 @@ async def consent_page(provider, request):
             )
         )
         body += f"<p>目前帳號：<strong>{html.escape(label or str(principal.account_id))}</strong></p>"
+        current = [
+            grant
+            for grant in provider.account_grants(principal.account_id)
+            if grant["client_id"] == pending["client_id"]
+        ]
         body += f"<form method='post' action='/oauth/consent'><input type='hidden' name='request_id' value='{html.escape(pending_id)}'>"
-        body += f"<input type='hidden' name='csrf' value='{csrf}'><button name='decision' value='approve'>允許讀取收藏</button>"
+        body += "<input type='hidden' name='scope_form' value='1'>"
+        body += "<p>要求的權限（可取消勾選不想授予的項目）：</p>" + _scope_list(requested, selectable=True)
+        if WRITE_SCOPES & set(requested):
+            body += (
+                "<p><small>寫入權限讓 AI 代你建立提醒、傳送乘車要求或路線到你的裝置。AI 用戶端應在每次執行前向你確認；"
+                "乘車追蹤仍須你在手機上按下確認才會開始，不會在背景自動定位。通知文字由 YABus 產生，AI 無法自訂內容或網址。</small></p>"
+            )
+        if current:
+            labels = "、".join(MCP_SCOPE_LABELS[s] for s in current[0]["scopes"])
+            body += f"<p>這會取代 {client_label} 目前的授權（目前：{html.escape(labels)}）。</p>"
+        body += "<p>有效期間最長 90 天，可隨時在「管理 AI 授權」撤銷。</p>"
+        body += f"<input type='hidden' name='csrf' value='{csrf}'><button name='decision' value='approve'>允許</button>"
         body += "<button class='secondary' name='decision' value='deny'>取消</button></form>"
         body += "<p>切換帳號： "
         for name, label in _login_providers(provider.settings).items():
@@ -661,11 +836,30 @@ async def consent_page(provider, request):
         body += "</p>"
         body += review_link
         response = page(
-            "授權讀取收藏", body, form_redirect_uri=str(params.redirect_uri)
+            "授權存取 YABus 帳號", body, form_redirect_uri=str(params.redirect_uri)
         )
         cookie(response, request, CSRF_COOKIE, csrf)
         return response
-    return page("連接你的收藏", body)
+    return page("連接你的 YABus 帳號", body)
+
+
+def _scope_list(scopes, *, selectable: bool) -> str:
+    """Every requested permission, one per line, with what it allows."""
+    items = ""
+    for scope in normalize_scopes(scopes):
+        badge = " <small>（寫入）</small>" if scope in WRITE_SCOPES else ""
+        text = (
+            f"<strong>{html.escape(MCP_SCOPE_LABELS[scope])}</strong>{badge}"
+            f"<br><small>{html.escape(MCP_SCOPE_DESCRIPTIONS[scope])}</small>"
+        )
+        if selectable:
+            items += (
+                f"<li><label><input type='checkbox' name='scope' value='{html.escape(scope)}' checked> "
+                f"{text}</label></li>"
+            )
+        else:
+            items += f"<li>{text}</li>"
+    return f"<ul class='scopes'>{items}</ul>"
 
 
 async def review_login(provider, request):
@@ -725,7 +919,7 @@ async def review_login(provider, request):
         + "<p><label>示範帳號 <input name='username' autocomplete='username' maxlength='120' required></label></p>"
         + "<p><label>密碼 <input type='password' name='password' autocomplete='current-password' maxlength='256' required></label></p>"
         + "<button type='submit'>登入示範帳號</button></form>"
-        + "<p>登入後，請回到 AI 用戶端連接 YABus，並確認讀取收藏的授權。</p>",
+        + "<p>登入後，請回到 AI 用戶端連接 YABus，並確認要授予的權限。</p>",
     )
     if error:
         response.status_code = 401
@@ -741,10 +935,16 @@ async def consent_submit(provider, request):
         raise HTTPException(401, "Sign in again")
     if form.get("decision") not in {"approve", "deny"}:
         raise HTTPException(400, "Invalid decision")
+    # The current form always marks itself; a form without the marker was
+    # rendered before permissions were selectable and approves what it showed.
+    scopes = (
+        [str(value) for value in form.getlist("scope")] if form.get("scope_form") == "1" else None
+    )
     redirect = provider.complete_consent(
         str(form.get("request_id", "")),
         principal.account_id,
         form.get("decision") == "approve",
+        scopes,
     )
     response = RedirectResponse(
         redirect,
@@ -853,15 +1053,30 @@ async def connections(provider, request):
     if request.method == "POST":
         form = await request.form()
         verify_csrf(provider, request, form)
-        provider.revoke_grant(str(form.get("grant_id", "")), principal.account_id)
+        provider.revoke_grant(
+            str(form.get("grant_id", "")),
+            principal.account_id,
+            pause_reminders=form.get("pause_reminders") == "1",
+        )
         return RedirectResponse("/oauth/connections", status_code=303)
     csrf = secrets.token_urlsafe(32)
-    body = "<p>以下應用程式可以讀取你的雲端收藏。撤銷後會立即停止存取。</p>"
+    body = (
+        "<p>以下 AI 應用程式可以存取你的 YABus 帳號。撤銷後立即停止存取，並取消它傳送、但手機尚未處理的乘車要求與路線通知。"
+        "已交給推播服務的通知無法收回；已在手機上開始的乘車追蹤不受影響。</p>"
+        "<p>你確認過的到站提醒屬於你的帳號，撤銷後仍會照常通知，可在 App、Discord 或此處一併暫停。</p>"
+    )
     grants = provider.account_grants(principal.account_id)
     for grant in grants:
-        body += f"<form method='post'><strong>{html.escape(grant['client_name'])}</strong> · 讀取收藏"
+        labels = "、".join(MCP_SCOPE_LABELS[scope] for scope in grant["scopes"])
+        body += f"<form method='post' class='grant'><strong>{html.escape(grant['client_name'])}</strong>"
+        body += f"<br><small>權限：{html.escape(labels)}</small>"
+        if grant["active_reminders"]:
+            body += (
+                "<br><label><input type='checkbox' name='pause_reminders' value='1'> "
+                f"同時暫停它建立的 {grant['active_reminders']} 個到站提醒</label>"
+            )
         body += f"<input type='hidden' name='grant_id' value='{html.escape(grant['id'])}'><input type='hidden' name='csrf' value='{csrf}'>"
-        body += "<button class='secondary'>撤銷授權</button></form>"
+        body += "<br><button class='secondary'>撤銷授權</button></form>"
     if not grants:
         body += "<p>目前沒有已授權的 AI 應用程式。</p>"
     body += "<p><a href='/account'>返回帳號</a></p>"

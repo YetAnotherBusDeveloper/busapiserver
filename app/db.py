@@ -656,6 +656,34 @@ CREATE TABLE IF NOT EXISTS integration_events (
 
 CREATE INDEX IF NOT EXISTS idx_integration_events_pending
     ON integration_events(client_id, delivered_at, failed_at, id);
+
+-- A server-validated route (direction, stop) pushed to one of the account's
+-- own devices so tapping it opens that route in YABus (view only: no trip
+-- tracking). No free text, URL or payload comes from the requester.
+-- push_status is the FCM hand-off only (sent = accepted by FCM); status is
+-- what the device reported (opened) or how the share ended.
+CREATE TABLE IF NOT EXISTS route_shares (
+    id                 TEXT PRIMARY KEY,
+    account_id         INTEGER NOT NULL,
+    target_device_id   INTEGER NOT NULL,
+    target_token_id    INTEGER,
+    routeid            TEXT NOT NULL,
+    pathid             INTEGER,
+    stopid             TEXT,
+    details_json       TEXT NOT NULL,
+    status             TEXT NOT NULL,
+    push_status        TEXT NOT NULL,
+    source_client      TEXT NOT NULL,
+    source_grant_id    TEXT,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    expires_at         INTEGER NOT NULL,
+    opened_at          INTEGER,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_route_shares_account
+    ON route_shares(account_id, created_at DESC);
 """
 
 DOWNLOAD_SCHEMA_SQL = """
@@ -828,6 +856,7 @@ def init_app_db(db_path: str | Path) -> None:
             _migrate_feedback_optional_details(connection)
             _migrate_integration_link_binding(connection)
             _migrate_push_registrations(connection)
+            _migrate_account_action_sources(connection)
         # The provider rebuild must toggle foreign_keys outside a transaction.
         _migrate_oauth_provider_checks(connection)
 
@@ -1117,6 +1146,53 @@ def _migrate_integration_link_binding(connection: sqlite3.Connection) -> None:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_arrival_reminders_discord_link"
         " ON arrival_reminders(discord_link_id)"
+    )
+
+
+def _migrate_account_action_sources(connection: sqlite3.Connection) -> None:
+    """Columns for MCP-originated account actions and reminder delivery state.
+
+    ``source_grant_id`` binds phone-bound work to the MCP grant it came from
+    (see ``app.integrations.mcp_access``). Existing rows keep NULL: they did
+    not come from an MCP grant. ``once_from`` lets a one-time reminder start
+    later than its creation; NULL keeps the old meaning (active from creation).
+    The ``last_*_status`` columns record each channel's latest hand-off
+    separately from whether the reminder fired.
+    """
+    wanted = {
+        "trip_requests": (("source_grant_id", "TEXT"),),
+        "arrival_reminders": (
+            ("source_grant_id", "TEXT"),
+            ("once_from", "INTEGER"),
+            ("last_app_push_status", "TEXT"),
+            ("last_app_push_at", "INTEGER"),
+            ("last_discord_status", "TEXT"),
+            ("last_discord_status_at", "INTEGER"),
+        ),
+    }
+    for table, columns in wanted.items():
+        existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()}
+        for name, kind in columns:
+            if name not in existing:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_trip_requests_source_grant ON trip_requests(source_grant_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_arrival_reminders_source_grant ON arrival_reminders(source_grant_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_route_shares_source_grant ON route_shares(source_grant_id)"
+    )
+    # Signing out (or revoking) the target login ends its unopened shares,
+    # like revoke_device_push does for trip requests.
+    connection.execute(
+        """CREATE TRIGGER IF NOT EXISTS revoke_route_shares AFTER UPDATE OF revoked_at ON account_device_tokens
+           WHEN NEW.revoked_at IS NOT NULL BEGIN
+               UPDATE route_shares SET status='cancelled', updated_at=NEW.revoked_at,
+                   push_status=CASE WHEN push_status IN ('queued','sending') THEN 'cancelled' ELSE push_status END
+               WHERE target_device_id=NEW.device_id AND target_token_id=NEW.id AND status='pending';
+           END"""
     )
 
 

@@ -15,7 +15,9 @@ from .common import IntegrationError, dumps, loads_object, now_seconds
 # location. "confirm": it can start trip tracking once the user taps a
 # notification or accepts a foreground prompt. No platform may claim "auto".
 TRIP_TRACKING_MODES = ("none", "confirm")
-_ALLOWED_CAPABILITY_KEYS = {"trip_tracking", "notifications", "app_version", "language"}
+# "route_share": the app opens a shared route from a tapped notification (view
+# only). Older apps never send it and are not offered as share targets.
+_ALLOWED_CAPABILITY_KEYS = {"trip_tracking", "notifications", "app_version", "language", "route_share"}
 # A native app renews this declaration on foreground entry, not on generic
 # account activity. Old installations, including a downgrade, age out.
 FOREGROUND_TRIP_TTL_SECONDS = 7 * 24 * 60 * 60
@@ -45,6 +47,10 @@ def normalize_capabilities(raw: Any) -> dict[str, Any]:
         if raw["language"] not in ("zh", "en"):
             raise IntegrationError(422, "invalid_capabilities", "Unsupported notification language.")
         result["language"] = raw["language"]
+    if "route_share" in raw:
+        if not isinstance(raw["route_share"], bool):
+            raise IntegrationError(422, "invalid_capabilities", "route_share must be a boolean.")
+        result["route_share"] = raw["route_share"]
     return result
 
 
@@ -221,6 +227,7 @@ def list_device_targets(settings: Settings, *, account_id: int) -> list[dict[str
                 "last_seen_at": int(row["last_seen_at"]),
                 "push_platform": push_platform,
                 "can_receive_reminders": bool(push_platform),
+                "can_receive_route_share": bool(push_platform) and capabilities.get("route_share") is True,
                 "trip_tracking": trip_mode,
                 "can_start_trip": trip_mode == "confirm",
             }

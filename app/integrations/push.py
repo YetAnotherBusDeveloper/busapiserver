@@ -15,6 +15,12 @@ from app.push_registry import PLATFORMS
 
 from .common import loads_object
 from .links import DISCORD_CLIENT_ID, SCOPE_TRIPS_WRITE, authorized_link
+from .mcp_access import MCP_SOURCE, authorized_grant
+from .scopes import SCOPE_NOTIFICATIONS_WRITE
+
+# A route share opens a route screen; only an app that declared it can do so
+# (older apps show the alert but a tap does nothing).
+ROUTE_SHARE_KIND = "route_share"
 
 # Existing in-process consumers (including yabus-discord-bot's ASGI contract
 # suite) can inject a synchronous sender. Production always uses app.fcm.
@@ -66,6 +72,18 @@ def device_push_entries(
     ]
 
 
+def _source_in_force(db, row, account_id: int, scope: str) -> bool:
+    """The Discord link or MCP grant a queued item came through, rechecked
+    right before each send: a revocation after queuing wins."""
+    if row["source_client"] == DISCORD_CLIENT_ID:
+        return bool(authorized_link(
+            db, link_id=row["source_link_id"], client_id=DISCORD_CLIENT_ID, account_id=account_id, scope=scope,
+        ))
+    if row["source_client"] == MCP_SOURCE:
+        return authorized_grant(db, grant_id=row["source_grant_id"], account_id=account_id, scope=scope) is not None
+    return True
+
+
 def _active(settings: Settings, entry: dict, account_id: int, kind: str, data: dict) -> bool:
     """Recheck cancellation, logout and rotation after queuing or backoff."""
     with get_connection(settings.app_db_path) as db:
@@ -79,24 +97,20 @@ def _active(settings: Settings, entry: dict, account_id: int, kind: str, data: d
             return False
         if kind == "trip_request":
             row = db.execute(
-                """SELECT source_client, source_link_id FROM trip_requests
+                """SELECT source_client, source_link_id, source_grant_id FROM trip_requests
                    WHERE id=? AND account_id=? AND target_device_id=? AND target_token_id=?
                      AND status IN ('pending','delivered') AND expires_at>?""",
                 (data["request_id"], account_id, entry["device_id"], entry["token_id"], int(time.time())),
             ).fetchone()
-            return bool(
-                row
-                and (
-                    row["source_client"] != DISCORD_CLIENT_ID
-                    or authorized_link(
-                        db,
-                        link_id=row["source_link_id"],
-                        client_id=DISCORD_CLIENT_ID,
-                        account_id=account_id,
-                        scope=SCOPE_TRIPS_WRITE,
-                    )
-                )
-            )
+            return bool(row and _source_in_force(db, row, account_id, SCOPE_TRIPS_WRITE))
+        if kind == ROUTE_SHARE_KIND:
+            row = db.execute(
+                """SELECT source_client, source_grant_id FROM route_shares
+                   WHERE id=? AND account_id=? AND target_device_id=? AND target_token_id=?
+                     AND status='pending' AND push_status='sending' AND expires_at>?""",
+                (data["share_id"], account_id, entry["device_id"], entry["token_id"], int(time.time())),
+            ).fetchone()
+            return bool(row and _source_in_force(db, row, account_id, SCOPE_NOTIFICATIONS_WRITE))
         reminder = db.execute(
             "SELECT channels, last_fired_at FROM arrival_reminders WHERE id=? AND account_id=?",
             (data["reminder_id"], account_id),
@@ -130,6 +144,10 @@ def send_to_devices(
             for entry in entries
             if entry["platform"] in ("android", "ios")
             and loads_object(entry["capabilities_json"]).get("trip_tracking") == "confirm"
+        ]
+    elif kind == ROUTE_SHARE_KIND:
+        entries = [
+            entry for entry in entries if loads_object(entry["capabilities_json"]).get("route_share") is True
         ]
     if not entries:
         return PushResult(sent=0, failed=0, skipped_reason="no_push_device")

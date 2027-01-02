@@ -151,6 +151,7 @@ def _lease(settings: Settings, *, client_id: str, limit: int) -> list[dict[str, 
                     after_id = int(row["id"])
                     if not _still_authorized(connection, row):
                         dropped.append(after_id)
+                        _mark_reminder_discord(connection, row, "skipped:link_inactive", now)
                     elif int(row["attempts"]) >= MAX_ATTEMPTS:
                         # A lost or ambiguous ACK must not cause unbounded redelivery.
                         _record_permanent_failure(connection, row, "ack_timeout", now)
@@ -234,6 +235,12 @@ def ack_events(
                     (now, int(event_id), client_id),
                 )
                 counts["delivered"] += cursor.rowcount
+                if cursor.rowcount:
+                    row = connection.execute(
+                        "SELECT * FROM integration_events WHERE id = ?", (int(event_id),)
+                    ).fetchone()
+                    # Discord accepted the DM; whether it was read is unknown.
+                    _mark_reminder_discord(connection, row, "delivered", now)
             for item in failed:
                 event_id = int(item["id"])
                 error = f"{item.get('error') or 'delivery failed'}"[:300]
@@ -285,3 +292,20 @@ def _record_permanent_failure(
             """,
             (f"discord: {error}", now, payload["reminder_id"], row["account_id"]),
         )
+        _mark_reminder_discord(connection, row, "failed", now)
+
+
+def _mark_reminder_discord(connection: sqlite3.Connection, row: sqlite3.Row | None, status: str, now: int) -> None:
+    """Record the Discord hand-off of the reminder occurrence this event is for."""
+    if row is None or row["kind"] != "arrival_reminder" or row["account_id"] is None:
+        return
+    payload = loads_object(row["payload_json"])
+    if not payload.get("reminder_id") or payload.get("fired_at") is None:
+        return
+    connection.execute(
+        """
+        UPDATE arrival_reminders SET last_discord_status = ?, last_discord_status_at = ?
+        WHERE id = ? AND account_id = ? AND last_fired_at = ?
+        """,
+        (status, now, payload["reminder_id"], row["account_id"], payload["fired_at"]),
+    )
