@@ -94,8 +94,11 @@ let data,
   loading = false;
 function nodeCard(n, full) {
   const info = [
-    ["執行版本", sha(n.sha)],
-    ["Tunnel", n.tunnel ? "已啟動" : "未確認"],
+    [
+      n.lastSha || n.problem === "stale" ? "上次觀測版本" : "執行版本",
+      sha(n.sha || n.lastSha),
+    ],
+    ["Tunnel", n.tunnel && n.problem !== "stale" ? "已啟動" : "未確認"],
   ];
   if (full)
     info.push(
@@ -104,6 +107,7 @@ function nodeCard(n, full) {
       ["靜態資料代次", `<code>${esc(n.generation || "—")}</code>`],
       ["運作時間", time(n.uptime)],
       ["最後部署", fmt(n.last)],
+      ["上次取得遙測", fmt(n.observed)],
       ["最後檢查", fmt(n.checked)],
     );
   return `<article class="panel"><div class="row"><div><h3>${esc(n.name)} · ${esc(n.role)}</h3><p>${esc(n.id)} / ${esc(n.provider)}</p></div>${badge(n.problem || "健康", n.problem ? (n.guest ? "wait" : "bad") : "")}</div>

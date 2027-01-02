@@ -1,5 +1,6 @@
 import hashlib
 import io
+import re
 import sqlite3
 import subprocess
 import sys
@@ -251,3 +252,24 @@ time.sleep(12)
         pass
     with agent.tree_fence(tmp_path, timeout=5):
         assert (tmp_path / "drained").is_file()
+
+
+def test_every_application_ddl_module_is_covered_by_the_compatibility_gate():
+    ddl = re.compile(r"\b(?:CREATE(?:\s+(?:VIRTUAL|TEMP))?|DROP|ALTER)\s+TABLE\b", re.I)
+    modules = {
+        p.as_posix()
+        for p in Path("app").rglob("*.py")
+        if ddl.search(p.read_text(encoding="utf8"))
+    }
+    assert modules and not modules.difference(release.CONTRACT)
+
+    def read(name):
+        return Path(name).read_bytes()
+
+    fingerprint = release.contract(read)
+    for path in modules:
+
+        def changed(name, target=path):
+            return read(name) + (b" changed" if name == target else b"")
+
+        assert release.contract(changed) != fingerprint

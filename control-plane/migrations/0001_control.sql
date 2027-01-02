@@ -17,6 +17,12 @@ CREATE TABLE events (
   phase TEXT NOT NULL, sha TEXT NOT NULL, at INTEGER NOT NULL, FOREIGN KEY(job) REFERENCES jobs(id)
 );
 CREATE INDEX timeline ON events(job, seq);
+-- Keep dashboard polling proportional to node count, not deployment history.
+CREATE TABLE last_change (node TEXT PRIMARY KEY, last INTEGER NOT NULL);
+CREATE TRIGGER record_change AFTER INSERT ON events WHEN NEW.phase IN ('confirmed','rolled_back') BEGIN
+  INSERT INTO last_change(node,last) VALUES(NEW.node,NEW.at)
+    ON CONFLICT(node) DO UPDATE SET last=max(last,excluded.last);
+END;
 CREATE TABLE audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER DEFAULT (unixepoch()),
   actor TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL);
 CREATE TRIGGER job_created AFTER INSERT ON jobs BEGIN

@@ -30,6 +30,7 @@ CONTRACT = (
     "app/cluster/analytics.py",
     "app/eta_observations.py",
     "app/mcp_auth.py",
+    "app/mcp_review.py",
 )
 
 

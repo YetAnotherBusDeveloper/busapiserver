@@ -101,6 +101,7 @@ export async function probe(n: NodeConfig, env: Bindings) {
               : "";
     data = {
       sha: p.sha,
+      observed: checked,
       ready: p.ready === true,
       tunnel,
       guest: p.mode === "guest",
@@ -116,6 +117,13 @@ export async function probe(n: NodeConfig, env: Bindings) {
     /* Never persist a remote error body or a thrown request. */
   }
   return env.DB.prepare(
-    `INSERT INTO probes VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET checked=excluded.checked,data=excluded.data,problem=excluded.problem WHERE excluded.checked>=checked`,
+    `INSERT INTO probes VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+      checked=excluded.checked,problem=excluded.problem,
+      data=CASE WHEN excluded.data='{}' THEN json_object(
+        'lastSha',coalesce(json_extract(probes.data,'$.sha'),json_extract(probes.data,'$.lastSha')),
+        'observed',json_extract(probes.data,'$.observed'),
+        'good',json_extract(probes.data,'$.good'), 'previous',json_extract(probes.data,'$.previous'))
+        ELSE excluded.data END
+      WHERE excluded.checked>=checked`,
   ).bind(n.id, checked, JSON.stringify(data), problem);
 }

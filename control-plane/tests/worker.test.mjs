@@ -400,3 +400,35 @@ test("a partial LKG preflight cannot be replayed against new node state", async 
     /incomplete LKG/,
   );
 });
+
+test("offline polling retains last observation, never reports it as live", async () => {
+  const n = inventory(env)[0];
+  offline = false;
+  await (await probe(n, env)).run();
+  offline = true;
+  await (await probe(n, env)).run();
+  await (await probe(n, env)).run();
+  const state = await snapshot(env, false);
+  assert.equal(state.nodes[0].problem, "offline");
+  assert.equal(state.nodes[0].lastSha, sha);
+  assert.ok(
+    !state.nodes[0].tunnel && !state.nodes[0].sha && state.nodes[0].observed,
+  );
+});
+test("last change summary updates only for committed or reverted nodes", async () => {
+  const { id } = await enqueue(env, "ops", "last", plan);
+  const node = inventory(env)[0].id;
+  for (const [phase, t] of [
+    ["staging", 201],
+    ["confirmed", 202],
+    ["rolled_back", 203],
+    ["healthy", 204],
+  ]) {
+    await env.DB.prepare(
+      "INSERT INTO events(job,node,phase,sha,at) VALUES(?,?,?,?,?)",
+    )
+      .bind(id, node, phase, sha, t)
+      .run();
+  }
+  assert.equal((await snapshot(env, false)).nodes[0].last, 203);
+});

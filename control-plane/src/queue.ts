@@ -429,9 +429,7 @@ export async function snapshot(
     db
       .prepare("SELECT * FROM audit ORDER BY seq DESC LIMIT ?")
       .bind(summary ? 0 : 60),
-    db.prepare(
-      "SELECT node,max(at) AS last FROM events WHERE phase IN ('confirmed','rolled_back') GROUP BY node",
-    ),
+    db.prepare("SELECT node,last FROM last_change"),
   ]);
   const jobs = [...live.results, ...history.results].map((row) => row as Job);
   const timeline = jobs.length
