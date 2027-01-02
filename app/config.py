@@ -322,7 +322,7 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        project_dir = Path(__file__).resolve().parent.parent
+        project_dir = Path(os.environ.get("YABUS_SHARED_DIR") or Path(__file__).resolve().parent.parent).resolve()
         load_dotenv(project_dir / ".env")
         db_path = Path(os.getenv("BUS_DB_PATH", project_dir / "bus.db")).resolve()
         download_db_path = Path(

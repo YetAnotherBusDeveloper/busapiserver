@@ -85,6 +85,7 @@ PUB = Policy.PUBLIC
 ROUTE_RULES: tuple[RouteRule, ...] = (
     # --- node-local ---------------------------------------------------------
     RouteRule("/health/live", Policy.NODE),
+    RouteRule("/health/deployment", Policy.NODE),
     RouteRule("/health/ready", Policy.NODE),
     RouteRule("/api/v1/service-status", Policy.NODE),
     RouteRule("/internal/**", Policy.NODE, note="node-to-node API, token protected"),

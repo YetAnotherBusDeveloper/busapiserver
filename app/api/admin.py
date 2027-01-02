@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 
 from app.auth_service import (
@@ -51,6 +51,27 @@ class StaticSyncRequest(BaseModel):
             if name not in cleaned:
                 cleaned.append(name)
         return cleaned or None
+
+
+@router.get("/admin", include_in_schema=False, response_model=None)
+@router.get("/admin/deployments", include_in_schema=False, response_model=None)
+def deployment_page(request: Request) -> FileResponse | RedirectResponse:
+    if get_request_principal(request) is None:
+        return RedirectResponse("/auth", status_code=302)
+    _require_admin(request)
+    return FileResponse(WEB_ROOT / "deployments.html", media_type="text/html", headers={"Cache-Control": "no-store"})
+
+
+@router.get("/api/v1/admin/deployments", include_in_schema=False)
+async def deployment_summary(request: Request) -> JSONResponse:
+    _require_admin(request)
+    from app.control_status import summary
+
+    try:
+        data = await summary()
+    except Exception:
+        raise HTTPException(status_code=503, detail="Control Plane unavailable.") from None
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/admin/user_manage", include_in_schema=False, response_model=None)

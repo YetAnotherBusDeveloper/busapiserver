@@ -229,6 +229,10 @@
       <md-icon slot="icon">inbox</md-icon>
       意見回饋
     </md-primary-tab>
+    <md-primary-tab id="tabDeployments">
+      <md-icon slot="icon">dns</md-icon>
+      部署中心
+    </md-primary-tab>
     <md-primary-tab id="tabAccount">
       <md-icon slot="icon">account_circle</md-icon>
       帳戶中心
@@ -594,6 +598,7 @@
     document.getElementById("tabAnnouncements").addEventListener("click", () => window.location.href = "/admin/announcements");
     document.getElementById("tabUsers").addEventListener("click", () => window.location.href = "/admin/user_manage");
     document.getElementById("tabFeedbacks").addEventListener("click", () => window.location.href = "/admin/feedbacks");
+    document.getElementById("tabDeployments").addEventListener("click", () => window.location.href = "/admin/deployments");
     document.getElementById("tabAccount").addEventListener("click", () => window.location.href = "/account");
 
     // Boot
