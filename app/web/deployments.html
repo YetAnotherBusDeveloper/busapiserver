@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>部署中心 · YABus</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        color: #e1e3e0;
+        background: #0f1418;
+        font:
+          16px/1.65 Roboto,
+          system-ui,
+          sans-serif;
+      }
+      nav {
+        display: flex;
+        overflow: auto;
+        background: #202327;
+        justify-content: safe center;
+      }
+      a {
+        color: #80f3d6;
+        padding: 16px;
+        white-space: nowrap;
+        text-decoration: none;
+      }
+      nav a {
+        color: #b0ccc2;
+      }
+      a[aria-current] {
+        color: #80f3d6;
+        border-bottom: 3px solid;
+      }
+      main {
+        margin: auto;
+        max-width: 1000px;
+        padding: 20px;
+      }
+      h1 {
+        font-size: 1.6rem;
+      }
+      .cta {
+        display: inline-block;
+        border-radius: 44px;
+        padding: 10px 18px;
+        background: #80f3d6;
+        color: #00382d;
+      }
+      #message {
+        color: #ffb4ab;
+      }
+      article {
+        padding: 16px;
+        background: #202327;
+        border-radius: 16px;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+      }
+      section {
+        display: grid;
+        gap: 10px;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+      }
+      h2 {
+        font-size: 1.1rem;
+        margin-top: 28px;
+      }
+    </style>
+  </head>
+  <body>
+    <nav>
+      <a href="/admin/analytics">數據統計</a
+      ><a href="/admin/announcements">公告管理</a
+      ><a href="/admin/user_manage">用戶管理</a
+      ><a href="/admin/feedbacks">意見回饋</a><a aria-current="page">部署中心</a
+      ><a href="/account">帳戶中心</a>
+    </nav>
+    <main>
+      <h1>部署中心</h1>
+      <a class="cta" rel="noreferrer" href="https://admin.avianjay.sbs/"
+        >開啟 Control Plane ↗</a
+      >
+      <p>此頁僅供查詢。部署與回滾須另經 Cloudflare Access 驗證。</p>
+      <p id="message" role="status">正在讀取狀態…</p>
+      <h2>叢集節點</h2>
+      <section id="nodes"></section>
+      <h2>佇列與最近部署</h2>
+      <section id="jobs"></section>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      function cards(id, items) {
+        $(id).replaceChildren(
+          ...items.map((text) => {
+            const card = document.createElement("article");
+            card.textContent = text;
+            return card;
+          }),
+        );
+      }
+      async function refresh() {
+        try {
+          const r = await fetch("/api/v1/admin/deployments", {
+            cache: "no-store",
+          });
+          if (!r.ok) throw Error();
+          const { nodes, jobs } = await r.json();
+          $("message").textContent =
+            new Set(nodes.map((n) => n.sha).filter(Boolean)).size > 1
+              ? "警告：各節點執行版本不一致。"
+              : "";
+          cards(
+            "nodes",
+            nodes.map(
+              (n) =>
+                `${n.name} · ${n.role} · ${n.problem || "健康"}\n${n.sha || "版本未知"}\nTunnel ${n.tunnel ? "已啟動" : "未確認"}`,
+            ),
+          );
+          cards(
+            "jobs",
+            jobs.length
+              ? jobs.map(
+                  (j) =>
+                    `${j.action} · ${j.state} ${j.error || ""}\n${j.sha || j.id}\n${j.nodes.map((id) => id + " · " + (j.events.filter((e) => e.node === id).at(-1)?.phase || "—")).join("\n")}`,
+                )
+              : ["尚無部署紀錄"],
+          );
+        } catch {
+          $("message").textContent =
+            "無法取得 Control Plane 狀態。請稍後再試或開啟獨立後台。";
+          cards("nodes", []);
+          cards("jobs", []);
+        } finally {
+          setTimeout(refresh, 30000);
+        }
+      }
+      refresh();
+    </script>
+  </body>
+</html>

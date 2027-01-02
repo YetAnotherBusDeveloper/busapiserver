@@ -16,3 +16,15 @@ logs/
 
 # Multi-server cluster state (snapshot generations, analytics spool)
 /cluster/
+
+# Control Plane local build and credentials
+control-plane/node_modules/
+control-plane/.wrangler/
+control-plane/worker-configuration.d.ts
+.dev.vars*
+.env.*
+!*.env.example
+deployment/releases/
+deployment/state/
+deployment/current
+/shared/

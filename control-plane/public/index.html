@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width,initial-scale=1,viewport-fit=cover"
+    />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0f1418" />
+    <title>YABus · Control Plane</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="frame bar">
+        <a class="logo" href="#overview"
+          ><svg viewBox="0 0 36 36" aria-hidden="true">
+            <rect width="36" height="36" rx="11" />
+            <path d="M10 10v3a8 8 0 0 0 8 8v6m0-6a8 8 0 0 0 8-8v-3" />
+            <circle cx="10" cy="10" r="2" />
+            <circle cx="26" cy="10" r="2" /></svg
+          >YABus <span>Control Plane</span></a
+        >
+        <nav>
+          <a href="#overview">總覽</a><a href="#nodes">節點</a
+          ><a href="#deployments">部署</a><a href="#audit">稽核紀錄</a>
+        </nav>
+        <button class="plain" id="refresh" aria-label="重新整理">↻</button>
+      </div>
+    </header>
+    <main class="frame">
+      <div id="message" role="status">正在透過 Access 驗證身分…</div>
+      <div id="content"></div>
+    </main>
+    <footer class="frame">
+      <span id="actor"></span
+      ><a href="https://bus.avianjay.sbs/admin/analytics" rel="noreferrer"
+        >應用管理 ↗</a
+      >
+    </footer>
+    <dialog id="editor">
+      <form id="form">
+        <h2 id="title"></h2>
+        <div id="fields"></div>
+        <p id="error" role="alert"></p>
+        <div class="row end">
+          <button type="button" id="cancel">取消</button
+          ><button class="primary" id="continue">下一步</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="confirm">
+      <form id="review">
+        <h2>確認操作</h2>
+        <p id="description"></p>
+        <div class="row end">
+          <button id="back" type="button">返回</button
+          ><button class="primary" id="submit">確認並送出</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

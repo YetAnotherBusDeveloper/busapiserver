@@ -1,0 +1,26 @@
+[
+  {
+    "id": "cx-example",
+    "name": "CX",
+    "provider": "pterodactyl",
+    "panel": "https://cx.example.org",
+    "server": "1234abcd",
+    "role": "replica",
+    "origin": "https://cx-node.example.org",
+    "secret": "CX",
+    "priority": 10,
+    "timeout": 300
+  },
+  {
+    "id": "nh-example",
+    "name": "NH",
+    "provider": "calagopus",
+    "panel": "https://nh.example.org",
+    "server": "12345678-1234-1234-1234-123456789abc",
+    "role": "primary",
+    "origin": "https://nh-node.example.org",
+    "secret": "NH",
+    "priority": 20,
+    "timeout": 300
+  }
+]

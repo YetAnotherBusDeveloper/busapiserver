@@ -1,0 +1,65 @@
+name: YABus deployment
+run-name: YABus ${{ inputs.deployment_id || 'enqueue' }}
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_id:
+        description: Control Plane internal lease only (leave blank to queue)
+        type: string
+      operation:
+        type: choice
+        options: [dry-run, deploy, rollback, start, stop, restart]
+        default: dry-run
+      target:
+        description: 'main, full SHA, release:tag or lkg (rollback only)'
+        type: string
+        default: main
+      selected:
+        description: Comma-separated node IDs (empty = entire cluster)
+        type: string
+      confirm:
+        description: I have verified the operation and target nodes
+        type: boolean
+        default: false
+  workflow_run:
+    workflows: [Control Plane CI]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+# Do NOT add Actions concurrency: manual runs only enqueue, the D1 lock owns FIFO.
+jobs:
+  engine:
+    if: >-
+      github.repository == 'YetAnotherBusDeveloper/busapiserver' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      ((github.event_name == 'workflow_dispatch' && (inputs.deployment_id != '' ||
+      (inputs.confirm && contains(fromJSON(vars.YABUS_OPERATORS || '[]'), github.actor)))) ||
+      (github.event_name == 'workflow_run' && vars.YABUS_AUTO_DEPLOY == 'true' &&
+      github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch == 'main'))
+    runs-on: ubuntu-latest
+    environment: yabus-production
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Enqueue or claim the immutable plan and roll out
+        env:
+          DEPLOYMENT_ID: ${{ inputs.deployment_id }}
+          OPERATION: ${{ inputs.operation }}
+          TARGET: ${{ inputs.target }}
+          SELECTED: ${{ inputs.selected }}
+          CONFIRM: ${{ inputs.confirm }}
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+          NODES_JSON: ${{ secrets.NODES_JSON }}
+          PANEL_KEYS: ${{ secrets.PANEL_KEYS }}
+          PROBE_KEY: ${{ secrets.PROBE_KEY }}
+          CONTROL_ENGINE_ID: ${{ secrets.CONTROL_ENGINE_ID }}
+          CONTROL_ENGINE_SECRET: ${{ secrets.CONTROL_ENGINE_SECRET }}
+          ACTIONS_SIGNING_KEY: ${{ secrets.ACTIONS_SIGNING_KEY }}
+        run: python3 -m deployment.engine.run

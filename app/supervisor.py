@@ -387,8 +387,23 @@ class Supervisor:
             self._connector_start_error or "exited", delay,
         )
 
+    def _trial_exposable(self) -> bool:
+        journal = self.api_env.get("YABUS_JOURNAL")
+        if not journal:
+            return True
+        try:
+            data = json.loads(Path(journal).read_bytes())
+            return data["current"] == self.api_env["YABUS_RELEASE"] and (
+                data["pending"] is None or data["pending"].get("expose") is True
+            )
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+
     def _supervise_connector(self, now: float) -> None:
         if self.connector_command is None:
+            return
+        if not self._trial_exposable():
+            self._unexpose("deployment_hold")
             return
         if self.connector.running:
             if self.connector.started_at and now - self.connector.started_at > 60:
@@ -455,6 +470,11 @@ class Supervisor:
             while not self.stop_requested.is_set():
                 self.step()
                 self.write_status()
+                if self.api_env.get("YABUS_JOURNAL") and (
+                    self._api_failures >= 3 or self._connector_failures >= 5
+                ):
+                    LOGGER.error("managed restart budget exhausted")
+                    return 1
                 self.wake.wait(timeout=self.interval)
                 self.wake.clear()
         finally:
@@ -580,7 +600,15 @@ def main(argv: list[str] | None = None) -> int:
     # Read the token (and every supervisor setting) the way the API would: a
     # token kept only in .env must start the supervised connector, not an
     # embedded one inside the API.
-    config_env = load_supervisor_env(process_env, PROJECT_DIR / ".env")
+    shared = Path(process_env.get("YABUS_SHARED_DIR") or PROJECT_DIR)
+    config_env = load_supervisor_env(process_env, shared / ".env")
+    if process_env.get("YABUS_JOURNAL"):
+        # Check identity before starting a process that could migrate app.db.
+        if (config_env.get("SERVER_NODE_ID") != process_env.get("LAUNCHER_NODE")
+                or config_env.get("SERVER_ROLE") != process_env.get("LAUNCHER_ROLE")
+                or not config_env.get("CLOUDFLARED_PATH") or not config_env.get("CLOUDFLARED_TUNNEL_TOKEN")
+                or config_env.get("SUPERVISOR_CONNECTOR_COMMAND")):
+            raise SystemExit("Invalid managed node configuration")
     args = parse_args(list(sys.argv[1:] if argv is None else argv), config_env)
     connector_command, connector_env = build_connector(config_env, process_env)
     status_file = Path(args.status_file).resolve() if args.status_file else None

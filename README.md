@@ -244,6 +244,10 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 啟動後可於 `/info/docs`（Swagger UI）或 `/info/redoc`（ReDoc）瀏覽完整、即時的 API 規格。
 
+## YABus Control Plane
+
+獨立部署後台、Access、D1 佇列、GitHub Actions、CX／NH 移轉、驗證與災難處理請見 [操作手冊](control-plane/README.md)。既有 `/admin/deployments` 只提供狀態檢視。未設定時不影響應用服務。
+
 ## 多伺服器部署（Primary／Replica）
 
 未設定任何叢集變數時，伺服器就是單一 primary，行為與過去完全相同。需要多台機器分擔公開流量時，可以把節點分成兩種角色：

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hmac
+import os
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
@@ -55,6 +58,22 @@ def service_status(request: Request) -> JSONResponse:
     if runtime is None:
         raise HTTPException(status_code=503, detail="Service status is not available yet.")
     return JSONResponse(runtime.service_status(), headers={"Cache-Control": "no-store"})
+
+
+@router.get("/health/deployment", include_in_schema=False)
+def deployment_probe(request: Request) -> JSONResponse:
+    """Node-local, read-only. Never accepts a shared tunnel response as identity."""
+    key = os.environ.get("CONTROL_PROBE_KEY", "")
+    if len(key) < 32 or not hmac.compare_digest(
+        key.encode(), request.headers.get("x-control-probe", "").encode()
+    ):
+        raise HTTPException(status_code=404)
+    runtime = _runtime(request)
+    if runtime is None:
+        raise HTTPException(status_code=503)
+    from app.control_status import probe_status
+
+    return JSONResponse(probe_status(runtime), headers={"Cache-Control": "no-store"})
 
 
 def require_internal(request: Request):
